@@ -115,7 +115,9 @@ UINT32 demoIdleTime  = 3*TICRATE;
 
 boolean nodrawers; // for comparative timing purposes
 boolean noblit; // for comparative timing purposes
-static tic_t demostarttime; // for comparative timing purposes
+// for comparative timing purposes (-timedemo). Uses the precise timer, since
+// g_time is not advanced continuously while a level is loading.
+static precise_t demostarttime;
 
 boolean netgame; // only true if packets are broadcast
 boolean multiplayer;
@@ -7388,6 +7390,10 @@ post_compat:
 	P_SetRandSeed(randseed);
 	G_InitNew(demoflags & DF_ENCORE, G_BuildMapName(gamemap), true, true); // Doesn't matter whether you reset or not here, given changes to resetplayer.
 
+	// -timedemo: start timing now that the level is loaded, so loading isn't counted
+	if (demo.timing)
+		G_DoneLevelLoad();
+
 	for (i = 0; i < MAXPLAYERS; i++)
 	{
 		if (players[i].mo)
@@ -7839,7 +7845,7 @@ void G_TimeDemo(const char *name)
 	demo.timing = true;
 	singletics = true;
 	framecount = 0;
-	demostarttime = I_GetTime();
+	demostarttime = I_GetPreciseTime();
 	G_DeferedPlayDemo(name);
 }
 
@@ -7913,9 +7919,10 @@ void G_DoPlayMetal(void)
 
 void G_DoneLevelLoad(void)
 {
-	CONS_Printf(M_GetText("Loaded level in %f sec\n"), (double)(I_GetTime() - demostarttime) / TICRATE);
+	CONS_Printf(M_GetText("Loaded level in %f sec\n"),
+		(double)(I_GetPreciseTime() - demostarttime) / I_GetPrecisePrecision());
 	framecount = 0;
-	demostarttime = I_GetTime();
+	demostarttime = I_GetPreciseTime();
 }
 
 /*
@@ -8010,18 +8017,15 @@ void G_StopDemo(void)
 // Stops timing a demo.
 static void G_StopTimingDemo(void)
 {
-	INT32 demotime;
-	double f1, f2;
-	demotime = I_GetTime() - demostarttime;
-	if (!demotime)
+	double seconds;
+	seconds = (double)(I_GetPreciseTime() - demostarttime) / I_GetPrecisePrecision();
+	if (seconds <= 0.0)
 		return;
 	G_StopDemo();
 	demo.timing = false;
-	f1 = (double)demotime;
-	f2 = (double)framecount*TICRATE;
 
 	CONS_Printf(M_GetText("timed %u gametics in %d realtics - %u frames\n%f seconds, %f avg fps\n"),
-				leveltime, demotime, (UINT32)framecount, f1/TICRATE, f2/f1);
+				leveltime, (INT32)(seconds*TICRATE), (UINT32)framecount, seconds, (double)framecount/seconds);
 
 	if (restorecv_vidwait != cv_vidwait.value)
 		CV_SetValue(&cv_vidwait, restorecv_vidwait);

@@ -49,6 +49,10 @@ void I_InitializeTime(void)
 	// I_StartupTimer is preserved for potential subsystems that need to setup
 	// timing information for I_GetPreciseTime and sleeping
 	I_StartupTimer();
+
+	// Start measuring from now, not from the counter's epoch (system boot),
+	// otherwise the first I_UpdateTime adds the whole system uptime to g_time.
+	oldenterprecise = I_GetPreciseTime();
 }
 
 void I_UpdateTime(fixed_t timescale)
