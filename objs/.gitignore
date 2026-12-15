@@ -3,6 +3,7 @@ SRB2.res
 depend.dep
 depend.ped
 *.o
+*.d
 #VC9 folder only
 /VC9/Win32
 /VC9/x64

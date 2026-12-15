@@ -24,7 +24,7 @@
 #     clean
 #       Remove all object files
 #     cleandep
-#       Remove depend.dep
+#       Remove generated dependency files
 #     dll
 #       compile primary HW render DLL/SO
 #     all_dll
@@ -599,6 +599,7 @@ all:	 pre-build $(BIN)/$(EXENAME)
 endif
 
 cleandep:
+	$(REMOVE) $(OBJDIR)/*.d
 	$(REMOVE) $(OBJDIR)/depend.dep
 	$(REMOVE) comptime.h
 
@@ -694,76 +695,58 @@ endif
 else
 ifdef SDL
 ifdef MINGW
-$(OBJDIR)/r_opengl.o: hardware/r_opengl/r_opengl.c hardware/r_opengl/r_opengl.h \
- doomdef.h doomtype.h g_state.h m_swap.h hardware/hw_gl.h screen.h \
- command.h hardware/hw_data.h hardware/hw_defs.h hardware/hw_md2.h \
- hardware/hw_glob.h hardware/hw_main.h hardware/hw_clip.h hardware/hw_portal.h\
- hardware/hw_md2load.h hardware/hw_md3load.h hardware/hw_model.h hardware/u_list.h \
- am_map.h d_event.h d_player.h p_pspr.h m_fixed.h tables.h info.h d_think.h \
- p_mobj.h doomdata.h d_ticcmd.h r_defs.h hardware/hw_dll.h
-	$(CC) $(CFLAGS) $(WFLAGS) -c $< -o $@
+$(OBJDIR)/r_opengl.o: hardware/r_opengl/r_opengl.c
+	$(CC) $(CFLAGS) $(WFLAGS) $(DEPFLAGS) -c $< -o $@
 else
-$(OBJDIR)/r_opengl.o: hardware/r_opengl/r_opengl.c hardware/r_opengl/r_opengl.h \
- doomdef.h doomtype.h g_state.h m_swap.h hardware/hw_gl.h screen.h \
- command.h hardware/hw_data.h hardware/hw_defs.h hardware/hw_md2.h \
- hardware/hw_glob.h hardware/hw_main.h hardware/hw_clip.h hardware/hw_portal.h \
- hardware/hw_md2load.h hardware/hw_md3load.h hardware/hw_model.h hardware/u_list.h \
- am_map.h d_event.h d_player.h p_pspr.h m_fixed.h tables.h info.h d_think.h \
- p_mobj.h doomdata.h d_ticcmd.h r_defs.h hardware/hw_dll.h
-	$(CC) $(CFLAGS) $(WFLAGS) -I/usr/X11R6/include -c $< -o $@
+$(OBJDIR)/r_opengl.o: hardware/r_opengl/r_opengl.c
+	$(CC) $(CFLAGS) $(WFLAGS) -I/usr/X11R6/include $(DEPFLAGS) -c $< -o $@
 endif
 endif
 
 endif
 
-#dependecy made by gcc itself !
-$(OBJS):
--include $(OBJDIR)/depend.dep
+# Each compile also writes a .d file listing the headers that object used.
+# -MP keeps deleted or renamed headers from breaking the build.
+DEPFLAGS:=-MMD -MP
+COBJS:=$(filter %.o,$(OBJS))
+DEPS:=$(wildcard $(COBJS:.o=.d))
 
-$(OBJDIR)/depend.dep:
-	@echo "Creating dependency file, depend.dep"
-	@echo > comptime.h
-	-$(MKDIR) $(OBJDIR)
-	$(CC) $(CFLAGS) -MM *.c > $(OBJDIR)/depend.ped
-	$(CC) $(CFLAGS) -MM $(INTERFACE)/*.c >> $(OBJDIR)/depend.ped
-ifndef NOHW
-	$(CC) $(CFLAGS) -MM hardware/*.c >> $(OBJDIR)/depend.ped
-endif
+# An object without a .d file has unknown dependencies, so always rebuild it.
+$(filter-out $(DEPS:.d=.o),$(COBJS)): FORCE
+.PHONY: FORCE
+FORCE:
 
-	$(CC) $(CFLAGS) -MM blua/*.c >> $(OBJDIR)/depend.ped
-
-	@sed -e 's,\(.*\)\.o: ,$(subst /,\/,$(OBJDIR))\/&,g' < $(OBJDIR)/depend.ped > $(OBJDIR)/depend.dep
-	$(REMOVE) $(OBJDIR)/depend.ped
-	@echo "Created dependency file, depend.dep"
+$(OBJS): | $(OBJDIR)
+-include $(DEPS)
 
 ifdef VALGRIND
 $(OBJDIR)/z_zone.o: z_zone.c
-	$(CC) $(CFLAGS) $(WFLAGS) -DHAVE_VALGRIND $(VALGRIND_CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(WFLAGS) -DHAVE_VALGRIND $(VALGRIND_CFLAGS) $(DEPFLAGS) -c $< -o $@
 endif
 
 $(OBJDIR)/comptime.o: comptime.c pre-build
-	$(CC) $(CFLAGS) $(WFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(WFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(BIN)/%.mo: locale/%.po
 	-$(MKDIR) $(BIN)
 	$(MSGFMT) -f -o $@ $<
 
 $(OBJDIR)/%.o: %.c
-	$(CC) $(CFLAGS) $(WFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(WFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(OBJDIR)/%.o: $(INTERFACE)/%.c
-	$(CC) $(CFLAGS) $(WFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(WFLAGS) $(DEPFLAGS) -c $< -o $@
 
 ifdef MACOSX
 $(OBJDIR)/%.o: sdl/macosx/%.c
-	$(CC) $(CFLAGS) $(WFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(WFLAGS) $(DEPFLAGS) -c $< -o $@
 endif
 
 $(OBJDIR)/%.o: hardware/%.c
-	$(CC) $(CFLAGS) $(WFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(WFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(OBJDIR)/%.o: blua/%.c
-	$(CC) $(CFLAGS) $(LUA_CFLAGS) $(WFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(LUA_CFLAGS) $(WFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(OBJDIR)/%.o: %.s
 	$(CC) $(OPTS) -x assembler-with-cpp -c $< -o $@
@@ -774,7 +757,7 @@ $(OBJDIR)/SRB2.res: win32/Srb2win.rc win32/afxres.h win32/resource.h
 ifdef SDL
 ifdef MINGW
 $(OBJDIR)/win_dbg.o: win32/win_dbg.c
-	$(CC) $(CFLAGS) $(WFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(WFLAGS) $(DEPFLAGS) -c $< -o $@
 endif
 endif
 
