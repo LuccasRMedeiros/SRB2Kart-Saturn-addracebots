@@ -268,22 +268,88 @@ if(${SDL2_FOUND})
 		target_compile_definitions(SRB2SDL2 PRIVATE -DHAVE_MIXER -DSOUND=SOUND_MIXER)
 	endif()
 
+	# Keep these in line with src/Makefile and src/sdl/Makefile.cfg.
+	# The game still builds without them, but silently loses the features.
 	target_compile_definitions(SRB2SDL2 PRIVATE
 		-DHAVE_SDL
 		-DHAVE_THREADS
+		-DDIRECTFULLSCREEN
+		-DDOSATURNJOIN
+		-DDOSATURNPAK
+		$<$<CONFIG:Debug>:_DEBUG>
+		$<$<CONFIG:Debug>:PARANOIA>
+		$<$<CONFIG:Debug>:RANGECHECK>
+		$<$<CONFIG:Debug>:PACKETDROP>
+		$<$<CONFIG:Debug>:MOBJCONSISTANCY>
 	)
 
-	## strip debug symbols into separate file when using gcc
-	# if(CMAKE_COMPILER_IS_GNUCC)
-	# 	if(${CMAKE_BUILD_TYPE} MATCHES Debug)
-	# 		message(STATUS "Will make separate debug symbols in *.debug")
-	# 		add_custom_command(TARGET SRB2SDL2 POST_BUILD
-	# 			COMMAND ${OBJCOPY} --only-keep-debug $<TARGET_FILE:SRB2SDL2> $<TARGET_FILE:SRB2SDL2>.debug
-	# 			COMMAND ${OBJCOPY} --strip-debug $<TARGET_FILE:SRB2SDL2>
-	# 			COMMAND ${OBJCOPY} --add-gnu-debuglink=$<TARGET_FILE_NAME:SRB2SDL2>.debug $<TARGET_FILE:SRB2SDL2>
-	# 		)
-	# 	endif()
-	# endif()
+	if(UNIX)
+		set_source_files_properties(${SRB2_BLUA_SOURCES} PROPERTIES COMPILE_DEFINITIONS LUA_USE_POSIX)
+	endif()
+
+	if(${CMAKE_SYSTEM_NAME} STREQUAL Linux)
+		# gnu17: the code doesn't compile as C23, the default since GCC 15
+		target_compile_options(SRB2SDL2 PRIVATE
+			-std=gnu17
+			-g
+			-fno-exceptions
+			-Wall
+			-W
+			-Wno-div-by-zero
+			-Wfloat-equal
+			-Wundef
+			-Wendif-labels
+			-Wpointer-arith
+			-Wbad-function-cast
+			-Wcast-qual
+			-Wcast-align
+			-Wwrite-strings
+			-Wsign-compare
+			-Waggregate-return
+			-Wmissing-prototypes
+			-Wmissing-declarations
+			-Wmissing-noreturn
+			-Wnested-externs
+			-Winline
+			-Wdisabled-optimization
+			-Wformat-y2k
+			-Wformat-security
+		)
+
+		# Make __FILE__ relative to src, as it is with the Makefile
+		include(CheckCCompilerFlag)
+		check_c_compiler_flag("-fmacro-prefix-map=old=new" SRB2_HAVE_MACRO_PREFIX_MAP)
+		if(SRB2_HAVE_MACRO_PREFIX_MAP)
+			target_compile_options(SRB2SDL2 PRIVATE "-fmacro-prefix-map=${CMAKE_SOURCE_DIR}/src/=")
+		endif()
+
+		# Export symbols (-rdynamic), so that backtraces show function names
+		set_target_properties(SRB2SDL2 PROPERTIES ENABLE_EXPORTS ON)
+
+		set(SRB2_CONFIG_HAVE_LIBBACKTRACE ON CACHE BOOL "Enable crash backtraces through libbacktrace.")
+		if(SRB2_CONFIG_HAVE_LIBBACKTRACE)
+			include(CheckIncludeFile)
+			include(CheckLibraryExists)
+			check_include_file(backtrace.h SRB2_FOUND_BACKTRACE_H)
+			check_library_exists(backtrace backtrace_create_state "" SRB2_FOUND_BACKTRACE_LIB)
+			if(SRB2_FOUND_BACKTRACE_H AND SRB2_FOUND_BACKTRACE_LIB)
+				target_compile_definitions(SRB2SDL2 PRIVATE -DHAVE_LIBBACKTRACE)
+				target_link_libraries(SRB2SDL2 PRIVATE backtrace)
+			else()
+				message(WARNING "You have specified that libbacktrace is available but it was not found. Crash logs will not be created.")
+			endif()
+		endif()
+
+		## split debug symbols into a separate file, which gdb and perf find through the debuglink
+		if(CMAKE_OBJCOPY)
+			add_custom_command(TARGET SRB2SDL2 POST_BUILD
+				COMMAND ${CMAKE_OBJCOPY} $<TARGET_FILE:SRB2SDL2> $<TARGET_FILE:SRB2SDL2>.debug
+				COMMAND ${CMAKE_OBJCOPY} --strip-debug $<TARGET_FILE:SRB2SDL2>
+				COMMAND ${CMAKE_OBJCOPY} --add-gnu-debuglink=$<TARGET_FILE:SRB2SDL2>.debug $<TARGET_FILE:SRB2SDL2>
+				VERBATIM
+			)
+		endif()
+	endif()
 
 	#### Installation ####
 	if(${CMAKE_SYSTEM} MATCHES Darwin)

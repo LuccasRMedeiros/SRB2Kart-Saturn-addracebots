@@ -1,0 +1,10 @@
+/* DO NOT MODIFY comprevision.h DIRECTLY! It will be overwritten by cmake. */
+
+#ifndef __COMPREVISION_H__
+#define __COMPREVISION_H__
+
+// Sources: @SRB2_SOURCE_HASH@
+#define SRB2_COMP_REVISION "@SRB2_COMP_REVISION@"
+#define SRB2_COMP_BRANCH   "@SRB2_COMP_BRANCH@"
+
+#endif

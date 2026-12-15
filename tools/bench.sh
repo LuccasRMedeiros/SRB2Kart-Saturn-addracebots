@@ -6,7 +6,7 @@
 #                 (default: replay/kart/MAP01-sonic-time-best.lmp)
 #   -n N          number of runs (default 3)
 #   -o DIR        output dir for logs/profiles (default ~/kart-profiles)
-#   -b BIN        game binary (default bin/Linux64/Release/lsdl2srb2kart)
+#   -b BIN        game binary (default build/bin/Linux64/Release/lsdl2srb2kart)
 #   --nodraw      skip rendering (measures game logic only)
 #   --perf        record a perf profile of each run (adds overhead; fps is lower)
 #   -t SECS       abort a run after SECS seconds (default 240)
@@ -22,7 +22,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HOMEDIR="${SRB2WADDIR:-$HOME/.srb2kart}"
 RUNS=3
 OUT="$HOME/kart-profiles"
-BIN="$ROOT/bin/Linux64/Release/lsdl2srb2kart"
+BIN="$ROOT/build/bin/Linux64/Release/lsdl2srb2kart"
 TIMEOUT=240
 NODRAW=0
 PERF=0
@@ -48,7 +48,7 @@ case "$DEMO" in
 	/*) echo "replay must be inside $HOMEDIR (playdemo only takes paths relative to it): $DEMO" >&2; exit 2 ;;
 esac
 [ -f "$HOMEDIR/$DEMO" ] || { echo "replay not found: $HOMEDIR/$DEMO" >&2; exit 2; }
-[ -x "$BIN" ] || { echo "game binary not found: $BIN (build with: make -C src LINUX64=1)" >&2; exit 2; }
+[ -x "$BIN" ] || { echo "game binary not found: $BIN (build with: cmake -S . -B build && cmake --build build)" >&2; exit 2; }
 if [ $PERF = 1 ] && ! command -v perf >/dev/null; then echo "perf not installed" >&2; exit 2; fi
 
 mkdir -p "$OUT"

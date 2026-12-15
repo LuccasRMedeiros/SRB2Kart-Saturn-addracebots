@@ -1,9 +1,10 @@
 # Building SRB2Kart Saturn
 
 These steps are for 64-bit x86 Linux and were tested on Debian 13 (trixie) with
-GCC 14.2 and GNU Make 4.4. Other platforms and compilers have not been tested.
+GCC 14.2 and CMake 3.31. Other platforms and compilers are not covered here.
 
-Build with GNU Make. The CMake files in the repository are not covered here.
+Build with CMake. The Makefiles in the repository are still used by GitLab CI,
+but are not covered here.
 
 Run all commands from the repository root.
 
@@ -13,14 +14,14 @@ On Debian 13:
 
 ```sh
 sudo apt update
-sudo apt install build-essential pkgconf libsdl2-dev libsdl2-mixer-dev \
+sudo apt install build-essential cmake libsdl2-dev libsdl2-mixer-dev \
     libpng-dev zlib1g-dev libcurl4-openssl-dev libgme-dev libopenmpt-dev
 ```
 
 | Package | Provides |
 |---|---|
-| `build-essential` | GCC, GNU Make, binutils and the C library headers |
-| `pkgconf` | `pkg-config`, used by the Makefile to locate libraries |
+| `build-essential` | GCC, GNU Make (run by CMake), binutils and the C library headers |
+| `cmake` | CMake |
 | `libsdl2-dev` | SDL2 |
 | `libsdl2-mixer-dev` | SDL2_mixer |
 | `libpng-dev` | libpng |
@@ -32,68 +33,64 @@ sudo apt install build-essential pkgconf libsdl2-dev libsdl2-mixer-dev \
 The build also links libbacktrace, which Debian's GCC already includes.
 
 Git is optional. The build uses it to embed the branch and commit in the game.
-Without Git metadata, `pre-build` may print `Error 1 (ignored)`, which is
-harmless.
 
 Only this step needs network access or a local package mirror. The remaining
-steps work offline.
+steps work offline. The game data is not needed to build.
 
 ## 2. Build
 
-Release build:
+Release build (the default):
 
 ```sh
-make -C src LINUX64=1 -j"$(nproc)"
+cmake -S . -B build
+cmake --build build -j"$(nproc)"
 ```
 
 Debug build (no optimization, extra runtime checks):
 
 ```sh
-make -C src LINUX64=1 DEBUGMODE=1 -j"$(nproc)"
+cmake -S . -B build/debug -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/debug -j"$(nproc)"
 ```
 
-A successful build ends with `Build is done`. The debug build currently prints a
-few compiler warnings, which don't stop it.
+**Read the warnings printed by the first command.** A missing library does not
+stop CMake: it warns and leaves that feature out. Without SDL2, it warns and
+builds no game at all.
+
+A successful build ends with `Built target SRB2SDL2`. The debug build currently
+prints a few compiler warnings, which don't stop it.
 
 ## 3. Find the output
 
 | Build | Executable | Debug symbols |
 |---|---|---|
-| Release | `bin/Linux64/Release/lsdl2srb2kart` | `bin/Linux64/Release/lsdl2srb2kart.debug` |
-| Debug | `bin/Linux64/Debug/lsdl2srb2kart` | `bin/Linux64/Debug/lsdl2srb2kart.debug` |
+| Release | `build/bin/Linux64/Release/lsdl2srb2kart` | `build/bin/Linux64/Release/lsdl2srb2kart.debug` |
+| Debug | `build/debug/bin/Linux64/Debug/lsdl2srb2kart` | `build/debug/bin/Linux64/Debug/lsdl2srb2kart.debug` |
 
 ## 4. Rebuild after changes
 
-Repeat the build command from step 2. Make recompiles the files affected by
-your edits, including changes to headers and `#include`s.
+Repeat only the `cmake --build` command from step 2. It picks up edits to
+sources, headers and CMake files, as well as new commits and branch switches.
 
-Clean before building only if you did any of the following:
-
-- changed the options passed to `make`
-- changed a Makefile or `.cfg` build file, including by pulling or switching branches
-- moved a `.c` file to another directory
-- updated the compiler or a library
-
-Make does not detect these changes. Skipping the clean can break the build, or
-produce an executable containing outdated objects without reporting any error.
-
-Release and debug objects are separate, so clean each configuration you use.
-
-Release:
+Start from scratch if you installed, removed or updated a library or the
+compiler, as CMake doesn't reliably detect these changes:
 
 ```sh
-make -C src LINUX64=1 clean
-make -C src LINUX64=1 -j"$(nproc)"
+rm -rf build
 ```
 
-Debug:
+This deletes both the release and the debug build. Then repeat step 2.
+
+## 5. Run without network access
+
+The game needs its data files (`srb2.srb` and the `.kart` files), which it looks
+for in `$SRB2WADDIR`, the current directory and `~/.srb2kart`.
+
+To play with no network access at all:
 
 ```sh
-make -C src LINUX64=1 DEBUGMODE=1 clean
-make -C src LINUX64=1 DEBUGMODE=1 -j"$(nproc)"
+unshare --map-current-user --net ./build/bin/Linux64/Release/lsdl2srb2kart
 ```
 
-Run `clean` as its own command, as shown, and not in the same parallel `make`
-invocation as the build. It removes object files and generated dependency
-information, and leaves the previous executable in place until the next
-successful build replaces it.
+`unshare` comes with util-linux and doesn't need root. Online play can't work
+when the game is started this way. Start the executable directly for that.

@@ -41,3 +41,16 @@ function(git_latest_commit variable path)
 
 	set(${variable} "${output}" PARENT_SCOPE)
 endfunction()
+
+# Short hash and subject
+function(git_commit_summary variable path)
+	execute_process(COMMAND ${GIT_EXECUTABLE} "-c" "log.showSignature=false" "show" "-s" "--format=%h %s" "HEAD"
+		WORKING_DIRECTORY "${path}"
+		RESULT_VARIABLE result
+		OUTPUT_VARIABLE output
+		ERROR_QUIET
+		OUTPUT_STRIP_TRAILING_WHITESPACE
+	)
+
+	set(${variable} "${output}" PARENT_SCOPE)
+endfunction()
