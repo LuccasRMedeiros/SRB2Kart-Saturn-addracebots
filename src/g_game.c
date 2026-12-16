@@ -50,6 +50,7 @@
 #include "b_bot.h"
 #include "m_cond.h" // condition sets
 #include "md5.h" // demo checksums
+#include "k_bot.h" // offline race bots
 #include "k_director.h" // SRB2kart
 #include "k_kart.h" // SRB2kart
 #include "k_stats.h" // SRB2kart
@@ -1887,6 +1888,11 @@ void G_Ticker(boolean run)
 
 			// Use the leveltime sent in the player's ticcmd to determine control lag
 			cmd->latency = modeattacking ? 0 : min(((leveltime & 0xFF) - cmd->latency) & 0xFF, MAXPREDICTTICS-1); //@TODO add a cvar to allow setting this max
+
+			// Offline-gated: race bots have no node, so their netcmds slot is
+			// empty; replace it with the AI's ticcmd. Recorded by demos below.
+			if (players[i].racebot && K_OfflineRaceActive())
+				K_BuildBotTiccmd(&players[i], cmd);
 		}
 	}
 
@@ -2075,6 +2081,7 @@ void G_PlayerReborn(INT32 player)
 	UINT8 splitscreenindex;
 	boolean spectator;
 	INT16 bot;
+	UINT8 racebot;
 	SINT8 pity;
 
 	// SRB2kart
@@ -2139,6 +2146,7 @@ void G_PlayerReborn(INT32 player)
 
 	mare = players[player].mare;
 	bot = players[player].bot;
+	racebot = players[player].racebot;
 	pity = players[player].pity;
 
 	// SRB2kart
@@ -2250,6 +2258,7 @@ void G_PlayerReborn(INT32 player)
 	p->mare = mare;
 	if (bot)
 		p->bot = 1; // reset to AI-controlled
+	p->racebot = racebot; // offline race bot (k_bot.c)
 	p->pity = pity;
 
 	// SRB2kart

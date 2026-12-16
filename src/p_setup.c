@@ -84,6 +84,7 @@
 // SRB2Kart
 #include "k_director.h" // K_InitDirector
 #include "k_kart.h"
+#include "k_botnav.h" // K_BotNavReset
 
 //
 // Map MD5, calculated on level load.
@@ -2975,6 +2976,10 @@ boolean P_SetupLevel(boolean fromnetsave, boolean reloadinggamestate)
 
 	if (!fromnetsave) //  ugly hack for P_NetUnArchiveMisc (and P_LoadNetGame)
 		P_SpawnPrecipitation();
+
+	// Race bot route data belongs to the previous map; it is rebuilt on
+	// first use. Behavior-neutral: frees AI-side memory only (k_botnav.c).
+	K_BotNavReset();
 
 #ifdef HWRENDER // not win32 only 19990829 by Kin
 	if (rendermode == render_opengl)

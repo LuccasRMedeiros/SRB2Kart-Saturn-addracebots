@@ -1,0 +1,1078 @@
+# Racing bots and Offline mode
+
+This document plans adding computer-controlled race opponents ("race bots") to
+SRB2Kart Saturn. They can only be played in a new local game mode called
+**Offline**. The document records what we want to build, why each decision was
+made, and how the pieces fit into the engine. Anyone working on this feature,
+human or agent, should read it first and keep it up to date. See
+[§11 Progress log](#11-progress-log) and [§10 Decision log](#10-decision-log).
+
+### Who decides what
+
+- **Game design belongs to the project owner.** This covers how bots behave and
+  how hard they are, which options the player sees and their defaults, menu
+  layout, race flow, rewards, and anything else the player experiences.
+  Agents may write proposals, marked **Proposal**, but must not treat them as
+  settled or implement them as final without the owner's approval. Approved
+  game-design choices are recorded in the decision log.
+- **Technical design** is the engine integration, determinism, keeping online
+  unchanged, and code structure. It can be decided while the work is done.
+  Record each decision in the decision log with its reason.
+
+For general engine background, see [ARCHITECTURE.md](ARCHITECTURE.md). Line
+numbers in this document refer to commit `157462531` and will drift. Search for
+the named function when a number no longer matches.
+
+---
+
+## 1. Goals and non-goals
+
+### Goals
+
+1. Race bots fill the grid in the existing **Multiplayer → Offline** mode
+   (owner decision, 2026-12-16). There is no new main-menu entry; "Offline
+   mode" in this document means that existing flow. It already supports 1 to
+   4 local splitscreen players, and bots fill the remaining slots.
+2. Bots that drive like players. They follow the track, drift for mini-turbos,
+   use items, recover from falls, and finish laps, so positions, the scoreboard
+   and the results screen work as in a real race.
+3. Race options exposed to the player. Which options, their ranges and their
+   defaults are game design, decided by the owner (see [§6](#6-offline-mode-user-experience)).
+4. A clean, documented foundation that later work can build on, such as a cup
+   or Grand Prix mode, better racing lines, or Lua access.
+
+### Non-goals
+
+- **No change to online multiplayer.** Hosting, joining, the network protocol,
+  netgame replays, server behavior and client behavior must stay identical. See
+  [§2](#2-the-hard-rule-online-is-untouched).
+- No bots in Time Attack. Records, ghosts and staff replays stay human-only.
+- **Proposal (owner to confirm):** no bots in Battle for the first version. The
+  technical design should not prevent them.
+- **Proposal (owner to confirm):** no Grand Prix or cups for the first version;
+  single races, chained by the existing advance-map flow. See
+  [§9](#9-open-questions).
+- No reuse or repair of the legacy SRB2 follower bot (`src/b_bot.c`). See
+  [§3.1](#31-the-legacy-bot-code-and-why-we-do-not-use-it).
+
+---
+
+## 2. The hard rule: online is untouched
+
+All new behavior must be unreachable when `netgame` is true. Concretely:
+
+| Must not change | Where it lives |
+|---|---|
+| Packet types and layouts, `PACKETVERSION` | `d_clisrv.h`, `d_clisrv.c` |
+| Text command ids (`XD_*`) and their payloads | `d_netcmd.h` |
+| Netsave (state sent to joining clients) | `p_saveg.c` |
+| Netvar defaults and their sync | `d_netcmd.c`, `command.c` |
+| Demo format of netgame replays | `g_game.c` (`G_BeginRecording`, `G_WriteDemo*`) |
+| Simulation results for human-only games | everything in `p_*`, `k_*`, `g_game.c` |
+
+Every change to shared code must fall into one of two categories. Each change
+must be labeled with its category in the code comment and in the commit
+message.
+
+- **Offline-gated:** wrapped in `if (K_OfflineRaceActive())` or tests
+  `player->racebot`. `K_OfflineRaceActive()` is false whenever `netgame` is
+  true (see [§4.1](#41-session-state)), and `racebot` is never set online.
+- **Behavior-neutral:** a guard that cannot fire for a human player. Example:
+  skipping slots whose `playernode == UINT8_MAX` in `PingUpdate`. Online
+  players always have a valid node, so online behavior is identical.
+
+Anything that fits neither category needs a decision-log entry before it is
+merged.
+
+Verification is listed in [§8](#8-testing-and-verification).
+
+---
+
+## 3. Current state
+
+### 3.1 The legacy bot code and why we do not use it
+
+The current bot code is the SRB2 "Tails follower" from 2007-2018. It is not a
+kart racer.
+
+- **`src/b_bot.c` and `src/b_bot.h`:** steer toward the console player's
+  character, jump when blocked, and respawn next to the master. The code knows
+  nothing about tracks, laps, items or drifting.
+- **It never runs.** Nothing in the engine calls `B_BuildTiccmd`.
+- **It can never be enabled.** `botskin` and `botingame` are only reset or read
+  from save data that is itself written from `botskin`. If they were ever set,
+  `D_MapChange` (`d_netcmd.c:2476`) would put the bot in player slot 1 as a fake
+  second splitscreen player, which does not scale to several bots.
+- **`player_t.bot` breaks a race bot.** Gameplay code treats `bot` as "sidekick,
+  not a real player":
+
+  | Location | Effect on a bot |
+  |---|---|
+  | `p_inter.c:988` | Starpost pickup ignored. Sector starposts go through the same code (`p_spec.c:3606`). The bot can never complete a lap. |
+  | `p_spec.c:3404` | Sector linedef executors not triggered, including "Race Lap". |
+  | `p_user.c:2828`, `p_user.c:4459` | No normal respawn. Respawn waits on `B_CheckRespawn` follower logic. |
+  | `g_game.c:2664` | `G_DoReborn` teleports the bot next to the console player (`B_RespawnBot`). |
+  | `p_user.c:4622` | Ignored by `cv_playersforexit`. |
+  | `p_user.c:431`, `p_user.c:471`, `p_inter.c:110` | Rings and points redirected to the console player. |
+  | `p_mobj.c`, `p_enemy.c` | Ignored by enemy targeting. |
+
+**Decision:** add a new field, `player_t.racebot`, and never set `bot`. The
+legacy code stays untouched for now. It is compiled, dead and harmless.
+Removing it is a separate cleanup ([§9](#9-open-questions)).
+
+### 3.2 Local game modes today
+
+| Mode | Entry | `netgame` | `multiplayer` | `modeattacking` |
+|---|---|---|---|---|
+| Time Attack | `M_ChooseTimeAttack` (`m_menu.c:9257`) → `G_DeferedInitNew` | 0 | 0 | `ATTACKING_RECORD` |
+| Offline server (splitscreen or alone) | Multiplayer → Offline → `M_StartServer` (`m_menu.c:10129`) | 0 | 1 | `ATTACKING_NONE` |
+| Online host | `M_StartServer` | 1 | 1 | `ATTACKING_NONE` |
+
+The offline server path gives us almost everything a bot race needs, for free:
+
+- the position HUD and mini-rankings;
+- the tab scoreboard (`HU_DrawRankings` requires `netgame || multiplayer`);
+- the multiplayer intermission with points (`Y_CalculateMatchData`: finishers
+  get `score += numplayers - position`);
+- the total-rankings screen;
+- advancing to the next map with score carried over;
+- optional voting.
+
+It also writes no time records and does not set `MV_BEATEN`. Both of those
+require `!multiplayer`.
+
+---
+
+## 4. Architecture
+
+### 4.1 Session state
+
+**New file pair `src/k_bot.c` / `src/k_bot.h`.** All bot logic lives here: the
+AI, slot management, and Offline-mode state. Add both to `src/CMakeLists.txt`
+and `src/Makefile`, next to `k_director`.
+
+**Offline-mode state.** Phase 1 has a single flag, private to `k_bot.c`:
+
+```c
+// k_bot.h
+void    K_SetOfflineRace(boolean active);
+boolean K_OfflineRaceActive(void); // flag && server && !netgame
+```
+
+When bot settings such as difficulty exist, they will be grouped into a
+struct in `k_bot.c` next to the flag. Which settings exist is game design.
+
+- The flag is a plain global, never a netvar. Online sessions never see it.
+- It is set in `M_StartServer`'s offline branch (Multiplayer → Offline →
+  Start), right after `SV_StartSinglePlayerServer()`.
+- It is cleared by `SV_StartSinglePlayerServer()` (so Time Attack and other
+  local starts never inherit it), by `M_StartServer`'s online branch, and by
+  `CL_Reset` (exit game, disconnect, abort).
+- `K_OfflineRaceActive()` also tests `!netgame`. A forgotten reset therefore
+  still cannot leak bots into an online game.
+
+**Session flags for an Offline race:** `netgame = false`,
+`multiplayer = true`, `modeattacking = ATTACKING_NONE`, `splitscreen = 0..3`.
+These are the flags the existing offline server path already sets.
+
+**Watch out:** `SplitScreen_OnChange` (`r_main.c:244`) runs
+`multiplayer = splitscreen` when `server && !netgame`. Changing the split count
+during a one-player Offline session would drop it to single player. See G8.
+
+### 4.2 Bot player slots
+
+Bots are ordinary `players[]` entries with `playeringame[i] = true`, so every
+existing system (physics, items, position, HUD, intermission, replays) treats
+them as racers. They differ from humans as follows.
+
+| Field | Human | Race bot |
+|---|---|---|
+| `playernode[i]` | 0 (local) | `UINT8_MAX` (no network node) |
+| `nodetoplayer*[]` | points to the slot | never points to a bot |
+| `players[i].racebot` | 0 | 1 |
+| ticcmd source | `netcmds[]` from the loopback node | AI, written directly into `players[i].cmd` |
+
+**Allocation.** Bots take slots from `MAXPLAYERS-1` (15) downward. Local
+humans take the low slots, 0 to 3. A slot is free for a bot only if it is not
+in game *and* no `nodetoplayer*` entry points to it. `SV_AddWaitingPlayers`
+assigns human slots through those arrays before `playeringame` is updated, so
+checking `playeringame` alone is not enough. The bot count is capped at
+`MAXPLAYERS - (splitscreen + 1)`.
+
+**Creation: `K_AddRaceBot()`, driven by `K_UpdateRaceBots()`.** It copies
+`Got_AddPlayer` (`d_clisrv.c:4398`) without the node logic:
+
+1. `CL_ClearPlayer(n); playeringame[n] = true; G_AddPlayer(n);`
+2. `playernode[n] = UINT8_MAX;` and raise `doomcom->numslots` if needed.
+3. Set the name in `player_names[n]` (the skin's real name), the skin with
+   `SetPlayerSkinByNum(n, skin)` (which also sets `kartspeed` and
+   `kartweight`), and `skincolor` (the skin's preferred color, avoiding the
+   human's color).
+4. `players[n].racebot = 1;` and store the per-bot AI parameters.
+
+**When: `Got_Mapcmd` (`d_netcmd.c`), right before `G_InitNew`.**
+
+- It runs on every map change, after `SV_SpawnServer` has reset the server
+  and after the human slots have been assigned. It runs inside the game's
+  ordered command execution.
+- `K_UpdateRaceBots()` adds or removes bots until the count matches the
+  request, so a change in the bot count applies at the next map.
+- Bots that are already in the game persist across map changes with their
+  score, so the next race's grid order follows the points.
+- Because it runs before `G_InitNew`, bots get start spots and are in the
+  demo header (multiplayer demos start during level setup).
+- Bots are added only when the gametype is Race. In Battle the count is 0.
+  Whether bots ever join Battle is game design.
+
+**Why not a new `XD_` text command?** That would add an id to the shared
+network protocol enum. Bots only exist on a non-networked, server-only machine,
+so a direct function call is enough and protocol files stay untouched.
+
+**`G_PlayerReborn` (`g_game.c:2133`)** memsets the player and restores selected
+fields. `racebot` and the AI parameters must be saved and restored there, the
+same way `bot` is today.
+
+**Removal.** `CL_RemovePlayer` (`d_clisrv.c:3279`) is already safe for nodeless
+slots: it touches node bookkeeping only when `playernode != UINT8_MAX`.
+`K_UpdateRaceBots` uses it to drop extra bots.
+
+**End of session: `K_ClearRaceBots()`, called from `CL_Reset`.**
+
+- It frees every bot slot and clears `racebot` on all slots.
+- This is needed because `SV_ResetServer` clears `playeringame` but not the
+  `players[]` structs, and netsave does not write `racebot`. Without it, a
+  stale flag could survive into a later online session.
+- Every `CL_Reset` caller runs while the level is still loaded, so freeing the
+  bots' mobjs there is safe.
+
+**Never kick a bot.** `Got_KickCmd` indexes `nodetoplayer[playernode[pnum]]`
+and calls `I_Ban(playernode)`. With `playernode = 255` both read out of bounds.
+`Got_KickCmd` now removes a `racebot` target with `CL_RemovePlayer` and returns
+(G2).
+
+### 4.3 Input injection
+
+**Where: `G_Ticker`, `g_game.c:1864-1890`, inside the `if (!demo.playback)`
+loop.** That loop copies `netcmds[]` into `players[i].cmd` and converts
+`latency`. Immediately after the copy for slot `i`:
+
+```c
+if (players[i].racebot && K_OfflineRaceActive())
+	K_BuildBotTiccmd(&players[i], cmd); // overwrite with AI output
+```
+
+**Why here:**
+
+- **Inside the simulation, before `P_Ticker`.** The AI sees the state of the
+  current tic, and the command is ready when the player thinks.
+- **Replays work with no extra format work.** `p_tick.c:688-694` writes
+  `players[i].cmd` for every slot in the game. Playback reads them back with
+  `G_ReadDemoTiccmd` and this branch is skipped (`demo.playback`). The AI never
+  runs during playback.
+- **The network layer is not involved.** No node, `nettics` entry or packet is
+  ever associated with a bot.
+
+**Note on `k_throwdir`.** It is computed from the command *before* the copy in
+that loop (`g_game.c:1879-1884`), so it uses the previous tic's buttons. That
+is acceptable, since humans get the same one-tic lag. If it matters, the bot
+helper can set `k_throwdir` itself.
+
+**What `K_BuildBotTiccmd` must produce:**
+
+| Field | Bot value |
+|---|---|
+| `forwardmove` | 0..50 (`MAXPLMOVE`). 50 = full throttle, 25 = "clutch" (accel+brake). Never above 50. |
+| `buttons` | `BT_ACCELERATE`, `BT_BRAKE`, `BT_DRIFT`, `BT_ATTACK` (edge-triggered: release one tic before pressing again), `BT_FORWARD`/`BT_BACKWARD` to aim items. |
+| `driftturn` | desired steer, −800..800 (`KART_FULLTURN`). Positive = left. |
+| `angleturn` | **absolute** facing: `((mo->angle >> 16) + K_GetKartTurnValue(p, steer)) \| TICCMD_RECEIVED`. Add the turn only when the kart can turn (moving, respawning, or rubber-burn), as `G_BuildTiccmd` does at `g_game.c:1195-1202`. |
+| `latency` | 0. The `latency` conversion has already run, and 0 means "no lag" to `P_MovePlayer`'s turn clamp. |
+| `aiming`, `sidemove` | 0 |
+
+Replicate `G_BuildTiccmd`'s turn rules rather than inventing new ones. The
+server-side clamp in `P_MovePlayer` (`p_user.c:2199-2257`) still applies, so a
+bot cannot turn faster than a human.
+
+### 4.4 Determinism and RNG
+
+- **Never use `P_Random*` in the AI.** It advances the synced seed. The AI
+  doesn't run on playback, so replays would desync (`DW_RNG` checks in
+  `G_ReadDemoExtraData`) and item rolls would change.
+- **Use a private PRNG in `k_bot.c`** (for example xorshift32, seeded from
+  `M_RandomKey` at session start), or use `M_Random*`. The AI's decisions are
+  captured in the recorded ticcmds, so replays still match.
+- **The AI must be read-only toward the world.** Do not call `P_TryMove` or
+  `P_CheckPosition` on real mobjs: they can trigger pickups through
+  `P_TouchSpecialThing`. Use sight checks, sector lookups, distance and angle
+  math, and `K_GetKartTurnValue`.
+- **Simulation code must not branch on `racebot`.** This applies to physics,
+  item odds, damage and the like. `racebot` is not stored in replays, so any
+  such branch would play back differently. Bots differ from humans only in
+  where their ticcmds come from. This rules out physics rubber-banding; see
+  [§5.5](#55-difficulty). The exception is code that never runs during
+  playback, or that only affects menus and HUD.
+
+### 4.5 Shared-code guards
+
+These are the places where a nodeless player or a bot would misbehave today.
+
+| # | Location | Problem | Fix | Category |
+|---|---|---|---|---|
+| G1 | `PingUpdate`, `d_clisrv.c:6497-6516` | Reads `nettics[playernode[i]]` with no guard. `playernode = 255` reads past `nettics[MAXNETNODES]`, which can produce a ping or TICQUEUE kick. This runs on offline servers too. | **Done:** skips `players[i].racebot`. The test is on `racebot`, not `playernode`, because online clients can have other players with no node. | Offline-gated |
+| G2 | `Got_KickCmd`, `I_Ban` | Out-of-bounds index for nodeless players | **Done:** a `racebot` target is removed with `CL_RemovePlayer` and the handler returns | Offline-gated |
+| G3 | Vote wait, `y_inter.c:1446-1460` | The server waits for every in-game player to vote. Bots never vote, so the vote waits for the timer. | Bots cast a vote right after the vote screen starts (random, from the private PRNG) | Offline-gated |
+| G4 | `G_PlayerFinishLevel`, `g_game.c:2027-2036` | `kartstats.matchesplayed++` drives extra emblems and unlock condition sets | **Not applied.** The owner decided Offline races keep everything the game allows today ([§6.3](#63-records-unlocks-and-stats)). Kept here so it is not re-proposed. | none |
+| G5 | `K_StatRound`, `k_stats.c:64` | Wins and podiums are counted when there are 2 or more players, so races against bots count | **Not applied**, for the same reason as G4 | none |
+| G6 | `K_CheckSpectateStatus`, `k_kart.c:7508` | Going from fewer than 2 players to 2 or more after `introtime` triggers the 3-second "challenger" map reset | Bots exist before the level loads ([§4.2](#42-bot-player-slots)), so this should not trigger. Verify. | none, verify |
+| G7 | Netvars (`cv_kartspeed`, `cv_numlaps`/`cv_basenumlaps`, `cv_kartfrantic`, `cv_kartencore`, `cv_advancemap`, ...) | Values chosen in the Offline menu would carry over into a later hosted game | Snapshot when entering Offline, restore when leaving | Offline-gated |
+| G8 | `SplitScreen_OnChange`, `r_main.c:244` | Changing the split count mid-session sets `multiplayer = splitscreen`, which turns a one-player Offline session into single player. It also adds or removes local players while bots hold slots. | To do: decide whether to block the change during an Offline session or keep `multiplayer = true`. Bot slots are already protected by top-down allocation. | Offline-gated |
+
+The search for these was thorough but not exhaustive. Add newly found cases to
+this table.
+
+---
+
+## 5. Bot AI
+
+### 5.1 Data the AI can read
+
+| Need | Source |
+|---|---|
+| Lap and checkpoint progress | `player->laps`, `player->starpostnum`, `numstarposts`, `cv_numlaps` |
+| Position | `kartstuff[k_position]`, computed by `K_KartUpdatePosition` (`k_kart.c:6337`) |
+| Checkpoint waypoints | `MT_BOSS3WAYPOINT` linked list from `waypointcap`, `health` = checkpoint index, `movecount` = lap filter. Index 0 is at the finish line. |
+| Starposts | `MT_STARPOST`, `health` = checkpoint number. Laid out in rows across the road. |
+| Offroad | `GETSECSPECIAL(sector->special, 1)` in {2,3,4} via `R_PointInSubsector` |
+| Boost pads | section3 specials 5/6, section4 special 6 |
+| Drift state | `k_drift`, `k_driftcharge`, `K_GetKartDriftSparkValue(p)` (thresholds ×1 / ×2 / ×4) |
+| Items | `k_itemtype`, `k_itemamount`, `k_itemheld`, `k_eggmanheld`, `k_itemroulette` |
+| Respawn | `k_respawn` (> 1 = carried by Lakitu, 1 = falling), `k_dropdash` |
+| Start countdown | `leveltime` vs. `starttime` |
+| Geometry | `P_CheckSight`, `P_PathTraverse`, `R_PointToAngle2`, `P_AproxDistance`, `P_GetSectorFloorZAt`, `P_BlockThingsIterator` |
+
+**No racing line exists in the maps.** The waypoints mark checkpoint rows, about
+10-13 per lap with 2-4 points each. They are not a path. Of 108 maps in the
+shipped `maps.kart`, 74 have them, and some have only 2-3.
+
+### 5.2 Navigation: a pathfinder for any course
+
+**Owner goal (2026-12-16):** bots should be adaptive and able to drive any
+course, including modded ones. Modded courses are not the current focus, but
+the design must not depend on data that only the stock maps have.
+
+**What "adaptive" means (owner, 2026-12-16):** an *agnostic algorithm*. The
+same algorithm computes an optimal racing line for any course from the
+course's own data, with no hand-made or per-map input. Bots follow that line
+with some noise, so races stay dynamic and bots don't drive identically.
+"Adaptive" does **not** mean learning between races.
+
+This section lists what exists today to build a pathfinder from. The map
+counts come from a read-only scan of the stock `maps.kart`: 108 maps, 75 of
+them race maps (a race map is one with a finish line).
+
+#### 5.2.1 Course markers
+
+| Marker | Definition | Stock race maps |
+|---|---|---|
+| Finish line | sector with special section 4 = 10 | 75 of 75 (by definition) |
+| Starposts (checkpoints) | thing type 502 (`MT_STARPOST`); number = `angle / 360`; laid out in rows across the road | 74 of 75; median 13 checkpoint numbers per map (maximum 30); 13 to 101 post objects |
+| Waypoints | thing type 292 (`MT_BOSS3WAYPOINT`); `health` = checkpoint number, `movecount` = lap filter | 74 of 75; median 54 points spread over about 13 numbers |
+
+- **The finish line and starposts are guaranteed, even on modded maps.** The
+  lap rules depend on them: a lap counts only after passing at least half the
+  checkpoints, in increasing order (`p_inter.c`, `p_spec.c`). Together they
+  give the course's direction and its sequence of gates.
+- **Waypoints are optional for map authors.** The engine only uses them to
+  break position ties (`K_KartUpdatePosition`). They are coarse markers, a few
+  points per checkpoint, not a racing line. Use them when present; never
+  depend on them.
+
+#### 5.2.2 Geometry
+
+Every SRB2Kart v1 map, stock or modded, uses the Doom binary format, so the
+same structures are always available (`r_defs.h`, `r_state.h`):
+
+- **Subsectors** (from the BSP): a full decomposition of the map into convex
+  floor regions. They are ready-made graph nodes.
+  - Each one knows its `sector`: floor and ceiling heights, slopes
+    (`f_slope`, `c_slope`), specials, and 3D floors (`ffloors`).
+  - Its edges (segs) know `frontsector`, `backsector` (NULL means a solid
+    wall) and `linedef`.
+  - **Catch:** vanilla subsectors are not closed polygons; edges along BSP
+    splits (minisegs) are missing. The OpenGL renderer builds the closed
+    convex polygons (`HWR_CreatePlanePolygons`, `hardware/hw_bsp.c`), but only
+    when `rendermode == render_opengl` (`p_setup.c`). The pathfinder needs its
+    own build, which can reuse that algorithm. The neighbor across an edge can
+    also be found with `R_PointInSubsector` just past the edge's midpoint.
+- **Traversability inputs:**
+  - one-sided vs two-sided linedefs; `ML_IMPASSIBLE` (and `ML_BLOCKMONSTERS`,
+    which does not block players);
+  - step height: `MAXSTEPMOVE` = 24 units, scaled by `mapobjectscale`
+    (`P_TryMove`);
+  - sector specials section 1 = 12 / 13 / 14 (wall / ramp / non-ramp sector)
+    change the step rules;
+  - ceiling clearance against the kart's height.
+- **Hard cases:**
+  - 3D floors (FOFs): bridges and overpasses, so one (x, y) can have several
+    drivable layers;
+  - slopes;
+  - polyobjects (moving geometry, `PolyObjects` in `p_polyobj.h`).
+
+#### 5.2.3 Terrain (per sector)
+
+| Type | Special | Stock race maps with it |
+|---|---|---|
+| Offroad weak / normal / strong | section 1 = 2 / 3 / 4 | 64 of 75 |
+| Death pit / instant kill | section 1 = 6, 7 / 8 | 71 of 75 |
+| Damage, spikes | section 1 = 1, 5 | |
+| Sneaker panel, speed pads | section 4 = 6; section 3 = 5 / 6 | 63 of 75 |
+| Spring panels, wind, conveyor | section 3 = 1, 3 / 2 / 4 | |
+| Zoom tubes | section 4 = 8 / 9, with `MT_TUBEWAYPOINT` objects | |
+
+Objects that matter for routes: springs (`MT_YELLOWSPRING`, `MT_REDSPRING`,
+`MT_BLUESPRING`, ...; 29 of 75 race maps) and item boxes (`MT_RANDOMITEM`,
+all 75).
+
+#### 5.2.4 Engine helpers
+
+| Need | Helper |
+|---|---|
+| Region and sector at a point | `R_PointInSubsector` |
+| Height at a point (slope- and FOF-aware) | `P_GetZAt`, `P_GetFFloorTopZAt` (`p_slopes.h`) |
+| Which lines a straight path crosses | `P_PathTraverse` |
+| Line of sight | `P_CheckSight` |
+| Line geometry | `P_PointOnLineSide`, `P_ClosestPointOnLine` |
+| Nearby lines and objects | `P_BlockLinesIterator`, `P_BlockThingsIterator` |
+| Kart handling model | `K_GetKartSpeed`, `K_GetKartAccel`, `K_GetKartTurnValue`, `K_GetKartDriftSparkValue` |
+
+**Not usable by the AI:** `P_TryMove` and `P_CheckPosition` have side effects
+(they can trigger pickups through `P_TouchSpecialThing`). See
+[§4.4](#44-determinism-and-rng).
+
+#### 5.2.5 Recordings of humans driving
+
+- **Staff ghosts** (`MAPxxSnn` lumps, 281 in `maps.kart`) hold per-tic
+  positions (`GZT_XYZ`, parsed by `G_AddGhost` / `G_GhostTicker`). They exist
+  only for stock maps, or for mods that ship their own.
+- **The player's Time Attack replays** hold the same kind of data for any map
+  the player has raced.
+- Either can be an optional hint about a good line. Neither works for every
+  map.
+
+#### 5.2.6 What does not exist
+
+- No navigation graph or racing line of any kind.
+- No distance to the finish measured along the track. The only
+  distance-to-finish function is a straight line (`K_GetDistanceToFinish`,
+  `k_director.c`).
+- No track width or lane information.
+- No knowledge of geometry that scripts move at runtime: linedef-executor
+  platforms, crushers, Lua on modded maps. Static analysis cannot see these.
+
+#### 5.2.7 Design: an optimal line, followed with noise
+
+The owner's definition of "adaptive" fixes the shape of the design. The
+algorithmic details below are a technical proposal and can change during
+implementation.
+
+Everything is built from the guaranteed data (5.2.1 to 5.2.3), so it works on
+any map:
+
+1. **Nav graph at map load.** *As built in Phase 2b: a uniform grid of cells,
+   not subsectors; see §7, Phase 2b.* Originally proposed: nodes are the
+   subsector regions (closed convex polygons built as in `hw_bsp.c`). Edges connect regions that are drivable
+   into each other, judged by walls, step height, the step-rule specials and
+   ceiling clearance. Each region gets a cost from its terrain: high for
+   offroad, blocked for pits and instant kill. 3D floors and slopes are handled
+   per layer.
+2. **Direction and progress.** Use the starposts and the finish line to orient
+   the graph. Compute, per region, the distance to the finish along the track
+   in checkpoint order (a backwards Dijkstra from the finish line, gated by the
+   checkpoint rows). Every point on the map then has a "which way is forward
+   and how far is left" value. This is also the fallback for recovery when a
+   bot is far off the line.
+3. **Optimal line, once per map.** From the graph, extract the cheapest
+   corridor of regions around one lap: the start/finish line through every
+   checkpoint row and back. Then turn it into a line a kart can drive:
+   - *Shortest path:* pull a string through the corridor's portals (the
+     funnel algorithm). This hugs the inside of every corner.
+   - *Driveable line:* relax that path inside the corridor's bounds to reduce
+     curvature (minimum-curvature smoothing), keeping a safety margin from
+     walls and hazards. This gives the wide-in, apex, wide-out shape.
+   - *Speed profile:* along the line, compute a target speed from the kart's
+     handling model (`K_GetKartSpeed`, `K_GetKartTurnValue`, drift values), so
+     bots know where to lift, drift or go flat out.
+
+   The line is computed from geometry only, so it is the same every time a map
+   loads and needs no recordings. It is AI-side data in `k_bot.c`, never
+   simulation state.
+4. **Following: one line per bot, with wider curves (owner, 2026-12-16).**
+   The variation between bots comes from *how much each bot widens the
+   curves*, not from random weaving. The game-design rules are in
+   [§5.6](#56-the-bot-field-challengers-and-wider-lines). The technical
+   proposal for how to do it:
+   - **A per-bot line, defined by curve radius.** Each bot has a *radius
+     multiplier* `k` (values in [§5.6](#56-the-bot-field-challengers-and-wider-lines)).
+     On every curve of the optimal line, the bot's line uses a radius `k`
+     times the optimal radius (equivalently, curvature divided by `k`):
+     less apex cutting, staying closer to the outside. Straights are
+     unchanged. The result is smoothed again and gets its own speed profile.
+   - **Track width limits it.** Where the corridor's safe width cannot fit
+     the larger radius, the line uses the largest radius that fits. So on a
+     narrow section, challengers and non-challengers can end up on the same
+     line.
+   - **Lap time is a result, not a target.** A wider curve can allow a
+     higher corner speed, so the time lost per curve varies. Estimating each
+     line's lap time from its speed profile is useful for tuning the
+     multipliers and for the debug output.
+   - **Multipliers are tunable constants.** The owner expects to change them,
+     so they live in one place in `k_bot.c` (a developer console variable is
+     fine while tuning).
+   - **Stable, not dancing.** A bot's line is fixed for the race. The only
+     variation while driving is small and slow: look-ahead, braking points
+     and timing. There is no lateral weaving.
+   - **Following.** Pure-pursuit steering on the bot's own line, with local
+     avoidance on top (walls, other karts, items, hazards; helpers in 5.2.4).
+
+   All randomness comes from the AI's private RNG
+   ([§4.4](#44-determinism-and-rng)).
+5. **Optional refinements.** Waypoints, staff ghosts and the player's replays
+   can be compared against or blended with the computed line where they
+   exist. They are never required.
+
+Open points:
+
+- How bots weigh shortcuts against risk, for example offroad or jumps over
+  pits (owner). This decides the terrain costs in step 1.
+- Build cost at map load on large maps (technical; measured in the Phase 2b
+  spike).
+- Routes that need springs, zoom tubes or boost panels to be reachable: the
+  graph needs special edges for them (technical).
+
+*Earlier plan, superseded by this section:* steer to the centroid of the next
+checkpoint's waypoints (Stage A), then follow racing lines sampled from staff
+ghosts (Stage B). Both ideas survive only as optional refinements in step 5.
+
+### 5.3 Driving behavior
+
+> **Proposal, game design.** Sections 5.3 to 5.5 describe how bots could
+> behave. They are starting points for the owner to accept, change or reject.
+> The technical constraint in [§4.4](#44-determinism-and-rng) is not up for
+> design: bots differ only in their inputs, never in physics or item odds.
+
+- **Throttle.** Hold accelerate. Release, or use the clutch, before sharp turns
+  when the turn needed exceeds what `K_GetKartTurnValue` allows at the current
+  speed. Brake only when about to hit a wall.
+- **Drift.** Start when the upcoming turn is long enough (angle change over the
+  look-ahead) and speed is above 20 units. Hold the turn inward to charge
+  faster. Release at the tier chosen for the difficulty (1×, 2× or 4×
+  `K_GetKartDriftSparkValue`).
+- **Start boost.** Press accelerate about 35 tics before `starttime`. A charge
+  of 36 or less gives a perfect sneaker; more than 50 stalls. Add timing jitter
+  by difficulty.
+- **Respawn.** While `k_respawn == 1`, hold accelerate for the drop dash.
+- **Being stuck.** If speed stays near zero for about 2 seconds while not
+  respawning, use the rubber-burn turn (accel + brake + steer at low speed) to
+  face the target, then drive.
+- **Wrong way.** If the angle to the target is more than 120 degrees, turn
+  around using the same method.
+
+### 5.4 Items
+
+The first version uses simple, readable rules. Make them more sophisticated
+later.
+
+- **Roulette:** press attack once the roulette can stop. The point where
+  stopping becomes allowed depends on position (`TICRATE + 3*(pingame -
+  position)`). Mashing lowers item quality, as it does for humans.
+- **Boosts (sneaker, rocket sneaker, invincibility, grow):** use on straights.
+  Use an extra one when offroad.
+- **Projectiles (orbinaut, jawz):** throw forward when a racer is within range
+  and roughly ahead.
+- **Defensive items (banana, mine):** hold them behind the kart. Drop or throw
+  them backward when a racer is close behind.
+- **SPB, Hyudoro, Thunder (shrink), Pogo, Eggman:** use soon after receiving
+  them. Pogo only on the ground.
+- Items are edge-triggered: release `BT_ATTACK` for at least one tic between
+  presses.
+
+### 5.5 Difficulty
+
+**For now there is one default difficulty (owner, 2026-12-16).** The table
+below is a proposal for later.
+
+Difficulty changes only the **inputs**, never the physics or the item odds
+([§4.4](#44-determinism-and-rng)). Suggested levels go from 1 (easy) to 9
+(hard), and each bot may get ±1 variation.
+
+| Parameter | Easy → Hard |
+|---|---|
+| Steering precision (noise added to the target angle) | high noise → none |
+| Look-ahead / line-following quality | short, centroid only → full racing line |
+| Drift tier released | none or tier 1 → tier 3 |
+| Start boost success rate | low → high |
+| Reaction delay for items and obstacles | long → short |
+| Item usage quality | random → rule-based |
+
+Any steering noise in this table must respect the owner's no-weaving rule
+([§5.6](#56-the-bot-field-challengers-and-wider-lines)). The main source of
+variation between bots is how much they widen the curves.
+
+Comeback assistance, which helps bots that fall behind, is possible only
+through inputs. For example, a trailing bot can raise its own difficulty
+parameters. Speed or odds cheats are forbidden ([§4.4](#44-determinism-and-rng)).
+
+### 5.6 The bot field: challengers and wider lines
+
+**Owner decision (2026-12-16).** Within one race's bots (the *cohort*):
+
+- **At least three challengers.** They stay close to the optimal line and
+  give the real challenge.
+- **The rest drive less optimized routes.** They open the curves more, so
+  each lap takes longer.
+- **The challenge is graded by how much a bot widens the curves.** The bots
+  meant to be harder widen less.
+- **No "dancing".** Bots never weave around the course. A less optimized bot
+  simply takes a more open route.
+
+- **Fewer than three bots: all of them are challengers.**
+- **How much wider, by curve radius** (provisional values, will change):
+
+  | Role | Curve radius vs. the optimal line | Multiplier `k` |
+  |---|---|---|
+  | Challenger | 0.2 times bigger | 1.2 |
+  | Non-challenger | 1 time bigger | 2.0 |
+
+  Read as: a challenger's curve radius is the optimal radius plus 20%; a
+  non-challenger's is double. For now there are two tiers, not a continuous
+  gradient. See 5.2.7 step 4 for how the multiplier is applied and where track
+  width limits it.
+- **One default difficulty for now.** There is no difficulty setting yet; the
+  table in §5.5 stays a proposal for later.
+
+**Choosing challengers: leaning toward random per session (owner, not final).**
+What a "session" is in this engine:
+
+- An Offline session starts when Multiplayer → Offline → Start is pressed
+  (`M_StartServer`, which calls `K_SetOfflineRace(true)`). It ends when the
+  player leaves the game (`CL_Reset`, `K_ClearRaceBots`).
+- In between, maps are chained by the existing flow: results screen, then the
+  next map or a vote (`cv_advancemap`). Bot slots, and their score, persist
+  across those map changes (§4.2).
+- So "random per session" means: pick the challengers when the bots are
+  first added in a session, and keep them for every race until the player
+  leaves. The per-bot role is AI-side state in `k_bot.c`, like the rest of
+  `botstate`.
+- Edge case (technical): if the bot count changes mid-session (today only
+  through the developer `offlinebots` variable), keep the existing roles and
+  pick more challengers only if needed to keep at least three.
+
+Still open (owner): confirm random per session, or choose another rule (per
+race, fixed per character, ...).
+
+---
+
+## 6. Offline mode user experience
+
+> **Proposal, game design.** The menu contents, option ranges, defaults, pause
+> menu and race flow in this section are proposals for the owner to decide.
+> The technical parts are settled: the session start sequence, the cvar
+> snapshot and restore (G7), and that menu settings are client cvars, not
+> netvars.
+
+### 6.1 Menu
+
+- **Entry point (owner decision):** the existing Multiplayer → Offline menu
+  (`MP_OfflineServerMenu`, `m_menu.c`). Its Start action, `M_StartServer`,
+  already sets up the session ([§4.1](#41-session-state)). Character and color
+  come from the existing player setup and splitscreen setup.
+- **Still to decide (owner):** which bot options appear in that menu, with
+  what ranges and defaults. Until then, the bot count is the console variable
+  `offlinebots` ([§7](#7-implementation-phases), Phase 1).
+- *Superseded proposal, kept for reference:* a separate Offline menu, modeled
+  on `SP_TimeAttackMenu` and `MP_OfflineServerMenu`, with these items:
+
+  | Item | Notes |
+  |---|---|
+  | Character / Color | Reuse `cv_chooseskin` and `cv_playercolor`, as Time Attack does |
+  | Level | `cv_nextmap`, race maps only, with a new level-list mode `LLM_OFFLINE` (or reuse `LLM_CREATESERVER` with the gametype set to Race) |
+  | Bots | 0..7 for the first version (8 racers total). `MAXPLAYERS` is 16, so a higher limit can be enabled later. |
+  | Difficulty | 1..9 |
+  | Game speed | Easy / Normal, plus Hard when `SECRET_HARDSPEED` is unlocked |
+  | Laps | map default or a fixed count |
+  | Encore | only when `SECRET_ENCORE` is unlocked |
+  | Start | starts the race |
+
+- **Menu cvars** are new `cv_offline*` variables with `CV_SAVE`, so the setup
+  is remembered. They are client cvars, not netvars, registered in
+  `D_RegisterClientCommands` or `M_Init` following existing Saturn conventions.
+  They are copied into `offlinerace` and into the netvars (with snapshots,
+  [§4.5 G7](#45-shared-code-guards)) at Start.
+- **Start action:**
+  1. Set the `offlinerace` fields and `active = true`.
+  2. Run the start sequence from the offline branch of `M_StartServer`:
+     `splitscreen = 0`, `SV_StartSinglePlayerServer()`, `multiplayer = true`.
+  3. Call `D_MapChange(map, GT_RACE, encore, resetplayers = 1, 1, false,
+     false)`.
+
+  Keep `modeattacking = ATTACKING_NONE`.
+
+### 6.2 During and after the race
+
+- **HUD.** Position, mini-rankings and the scoreboard all work, because
+  `multiplayer = true` and there is more than one racer. There is no "FREE
+  PLAY" banner.
+- **Pause menu.** `M_StartControlPanel` uses `MPauseDef` when `multiplayer` is
+  true. Offline mode should get its own small pause menu: Continue, Retry
+  (restart the map with the same bots and reset score), Quit to the Offline
+  menu.
+- **After the race.** The standard multiplayer intermission awards points, then
+  the total rankings are shown. Next, the game follows `cv_advancemap`; for
+  Offline the suggested default is "Next". If voting is used, the bots vote
+  (G3).
+- **Leaving.** Quitting from the pause menu goes back to the Offline menu. It
+  clears the offline flag, restores the netvar snapshots (G7) and removes
+  the bots (`CL_Reset` already wipes the slots).
+
+### 6.3 Records, unlocks and stats
+
+**Owner decision (2026-12-16):** Offline races allow everything the game
+allows today. Nothing is blocked specifically for Offline. Offline-specific
+rewards may be added later, and that is game design.
+
+The table shows what this means, given that Offline uses the same flags as
+the existing offline multiplayer server.
+
+| System | Offline-mode behavior | Why |
+|---|---|---|
+| Time records, best replays | not written | require `!multiplayer && ATTACKING_RECORD`; Time Attack only |
+| `MV_BEATEN` | not set | requires `!multiplayer` |
+| Time emblems | not affected | depend only on records |
+| Map emblem pickups | the human can collect them | unchanged |
+| `matchesplayed` and extra emblems / unlocks | counted | unchanged (G4 not applied) |
+| `K_StatRound` wins and podiums | counted | unchanged (G5 not applied) |
+| Linedef unlock triggers | not triggered | require `!(netgame\|\|multiplayer)` |
+| Replays | recorded like offline multiplayer when `cv_recordmultiplayerdemos` is on | unchanged. Bot ticcmds are recorded naturally. |
+
+---
+
+## 7. Implementation phases
+
+Each phase ends in a buildable, playable state. Update [§11](#11-progress-log)
+when a phase starts and when it finishes.
+
+**Phase 0: documentation.** This document.
+
+**Phase 1: nodeless bot slots (no AI). DONE, 2026-12-16.**
+
+What was built:
+
+| Piece | Where |
+|---|---|
+| Module | `src/k_bot.c`, `src/k_bot.h`, added to CMake and the Makefile |
+| Session flag | `K_SetOfflineRace` / `K_OfflineRaceActive`: a static flag, gated by `server && !netgame` |
+| Player field | `player_t.racebot` (`d_player.h`), kept by `G_PlayerReborn` |
+| Fill or trim the grid | `K_UpdateRaceBots()` in `Got_Mapcmd`, before `G_InitNew`. Top-down slots, Race only. |
+| Session cleanup | `K_ClearRaceBots()` in `CL_Reset` |
+| Bot input | `K_BuildBotTiccmd()` in `G_Ticker`, after the `netcmds` copy. Phase 1 holds still: `angleturn` is the current facing, everything else is 0. |
+| Guards | G1 (`PingUpdate`) and G2 (`Got_KickCmd`) |
+| Bot count (developer) | console variable `offlinebots` (0..15, default 0, not saved). With 0, Offline behaves exactly as before. |
+| Start without the menu (developer, temporary) | `offlinerace <map>`, title screen only. Same as Multiplayer → Offline → Start with Race. |
+| Bot look (placeholder, game design open) | random skin in its preferred color, named after the skin's real name |
+
+How it was verified:
+
+- The game ran headless (`SDL_VIDEODRIVER=dummy`) with a scratch `HOME` and
+  symlinked game data, and screenshots were checked:
+  - 7 bots and 15 bots fill the grid and appear in the position HUD;
+  - they stay put for more than 35 s with no kick, so the ping check is fine;
+  - bots carry over through `map` changes;
+  - changing `offlinebots` takes effect at the next map;
+  - exiting to the title and starting a new race works.
+- G6 (the "challenger" reset) did not trigger.
+- Not yet verified: interactive play through the real menu, a recorded replay,
+  the netgame compatibility test ([§8](#8-testing-and-verification)), the
+  Makefile build, and an AddressSanitizer build.
+
+**Phase 2: bots press buttons, with no navigation. DONE, 2026-12-16.**
+
+Scope set by the owner: bots must execute commands (accelerate, steer, throw
+items). They don't need to move logically, but they need to at least move.
+Navigation moved to Phase 2b.
+
+What was built, all in `K_BuildBotTiccmd` (`k_bot.c`):
+
+| Piece | Behavior |
+|---|---|
+| AI state | `botstate[MAXPLAYERS]`, private to `k_bot.c`, reset when a bot is added. Not simulation state: it only feeds the ticcmd. |
+| RNG | private xorshift32 (`K_BotRange`), seeded from `M_RandomKey` when an offline race starts. Never `P_Random`. |
+| Countdown | no input before `starttime`. Holding accelerate early would stall the kart. No start boost yet. |
+| Throttle | `BT_ACCELERATE`, `forwardmove = 50` |
+| Steering | wander: a new random target every 0.5-2 s (average of two rolls, so small corrections are more common than full locks), eased by `KART_FULLTURN/8` per tic. `driftturn` is the raw steer, and `angleturn` follows `G_BuildTiccmd`'s rules (`K_GetKartTurnValue`, turn only when moving, rubber-burning or respawning). |
+| Stuck recovery | nearly stopped for 1 s while free to drive (not respawning, spun out, squished or under `pw_nocontrol`): reverse (`BT_BRAKE`, `forwardmove = -25`) for 1 s at full lock to one side |
+| Items | a one-tic `BT_ATTACK` press every 0.5-3 s. This stops the roulette, uses items, and holds then throws bananas and orbinauts. A random throw direction (`BT_FORWARD` / `BT_BACKWARD` / none) is held between presses, because `k_throwdir` is read from the previous tic's buttons. |
+| Respawn | accelerate stays held, so the drop dash happens naturally |
+
+No drifting yet.
+
+How it was verified (headless, scratch `HOME`):
+
+- Screenshots at 7 s, 18 s and 61 s with 7 bots: the grid empties, bots spread
+  around the minimap, positions change, and there are collisions.
+- A Lua probe (`-file`, logging bot item slots) showed bots receiving items
+  and using them (item types 6, 7 and 10 seen going from held to used).
+- A replay was recorded (`netdemo_record 2`, ended with `exitlevel`) and
+  played back in full with no "Demo playback has desynced" warnings. Those
+  warnings cover the RNG check and the per-player position check.
+
+**Phase 2b: pathfinder ([§5.2](#52-navigation-a-pathfinder-for-any-course)). IN PROGRESS, paused 2026-12-16.**
+
+Scope set by the owner: compute the route between the course's sectors, avoid
+walls and death pits, ignore other terrain modifiers. **Done when** bots
+finish 3 laps. **Not done yet:** on MAP01 the bots now pass checkpoints 1 to 8
+of 9 (about 59 s in), but in the latest build no bot completed a lap. See
+"What does not work yet" below.
+
+*What was built.* New module `src/k_botnav.c` / `k_botnav.h`. The only other
+engine change is one behavior-neutral call to `K_BotNavReset()` in
+`P_SetupLevel` (`p_setup.c`), which frees AI-side memory.
+
+| Piece | How it works |
+|---|---|
+| Grid | Square cells of 64 units × `mapobjectscale` (at least 32) over the blockmap area. A cell is a node only if a flood fill from the player starts reaches it. Built on the first bot tic of a map, freed on level setup and when bots are cleared. Developer output prints the cell count, jump count, target count, build time, and per target the target cells and cells with a route. |
+| Driveable move | `K_NavTrace`: two parallel `P_PathTraverse` traces, one on each side at the kart's radius, must both pass. Blocked by: one-sided or `ML_IMPASSIBLE` lines; a step up taller than `MAXSTEPMOVE` (doubled in section 1 = 13 sectors, zero in section 1 = 12, as in `P_TryMove`); headroom below the kart's height; solid midtextures (Effect 4, same rule as `P_LineOpening`, e.g. rope fences); entering a death pit (section 1 = 6, 7, 8). |
+| 3D floors | `K_NavSurfaceAt`: a kart at height z drives on the highest solid surface it can reach (the sector floor, or the top of a solid 3D floor no more than a step above z). A bridge over a pit is road; only the pit floor is a pit. The ceiling is the sector ceiling or the bottom of the lowest solid 3D floor above. Each node stores the height of its surface. |
+| Solid scenery | Cells within (object radius + kart radius) of a solid, non-moving object are blocked. On MAP01 this blocked nothing; it is kept because other maps have solid scenery. |
+| Jumps over pits | Pits are blocked; gaps are crossed only by *jump edges*: from a pit-edge cell, straight across (8 directions, up to 16 cells) to the first non-pit cell, if no wall is in between, the landing is lower than the take-off, and the gap is shorter than a kart flies while falling that height at about 30 units/tic (`gravity` × `mapobjectscale`). |
+| Costs | 10 straight, 14 diagonal; +20 to enter a cell next to a wall; +80/+40/+20 for cells 0/1/2 cells from a pit edge; +40 per jump. No terrain costs (owner's scope). |
+| Targets | Gates are "Starpost Activator" sectors (section 4 = 1), numbered by the starpost inside them (same lookup as the engine), plus finish-line sectors (section 4 = 10). Starposts without an activator fall back to the cell they stand in. All 75 stock race maps have activator sectors. |
+| Distance fields | One backwards Dijkstra per target (`K_NavDijkstra`). **One-way gates:** the search may enter another gate's cells but not leave that gate, except for the gate just before the target in lap order (the finish line for checkpoint 1, the last checkpoint for the finish). This gives the track direction: going backwards would mean crossing other gates. |
+| Target choice | `K_NavPlayerTarget`: the lowest-numbered checkpoint the game would accept (above `starpostnum`, below `starpostnum + numstarposts/2` on circuits) that has a route from the bot's cell, else the finish line once `starpostnum >= numstarposts - numstarposts/2`. The choice is kept until the bot's checkpoint or lap changes (`navchoice`). |
+| Steering point | Follow the chosen field downhill up to 10 cells (jump edges included; the chain stops after a jump). Aim at the farthest chain cell the kart can reach in a straight line. If the next step is a jump, aim at the landing; if a jump is further on, look only as far as its take-off cell. Off the grid or no route: aim at the closest routed cell within 3 cells. Inside the target area: look ahead along the next target. |
+| Driving (`k_bot.c`) | Steer at the point: proportional, full lock at 20 degrees off. More than 60 degrees off: rubber-burn turn when slow, lift off the throttle when above 25 units/tic, otherwise hold accelerate. Stuck recovery (nearly stopped for 1 s) reverses toward the route. No route at all: Phase 2 wander. Items unchanged from Phase 2. |
+| Developer | `botdebug on` prints, once a second per bot: position, checkpoint, lap, cell, target, distance, chain, the steer point, and the jumps on the rest of its route. |
+
+*How it was tested* (headless, scratch `HOME`, MAP01 only):
+
+- Lua probes loaded with `-file` (in the session scratchpad, not committed):
+  - checkpoint, lap and finish logging;
+  - per-second traces of position, sector, floor height and speed;
+  - per-tic physics (momentum, inputs, offroad);
+  - dumps of lines and objects around a point.
+- `view 16` switches the camera to bot slot 15 for screenshots.
+- `botdebug on` shows what the route tells the bot.
+- Results vary between runs (items, collisions and `M_Random` differ), so a
+  change needs several runs to judge.
+
+*What does not work yet, and why.* Each item was observed on MAP01.
+
+1. **Jumps are not taken.** Bots reach MAP01's ramp jump (take-off around
+   (2464, −8096), landing around (2208, −8352)) and circle near the take-off.
+   - *Why:* the steer point is the take-off cell itself, and the landing only
+     becomes the target once the bot is inside that exact cell. So it
+     arrives slow and pointing the wrong way, and never launches.
+   - *Proposed fix* (written, not applied when the work was paused): when a
+     jump is in the chain and a straight jump from the bot's current position
+     to the landing is valid (`K_NavTrace` with jump set, from `mo->z`), aim at
+     the landing immediately.
+2. **Checkpoint 9 is unreachable for most of the map.** Its field reaches
+   5,817 of 56,789 cells; the others reach about 55,000.
+   - *Effect:* after checkpoint 8, bots usually target the finish line
+     directly (allowed by the lap rule).
+   - *Why:* not investigated yet. Likely candidates: the activator is past the
+     jump or on a 3D-floor layer the single-height grid misses, or the
+     one-way gate rule seals it.
+3. **One height per cell.** Where a road passes under a bridge, only the level
+   reached first by the flood fill is mapped.
+   - *Why:* nodes are 2D cells.
+   - *Fix direction:* layered nodes (several per cell, keyed by surface).
+4. **Graph and physics disagree on slopes and offroad.** Terrain is ignored by
+   design, so routes cross steep grass slopes beside pits. There the kart is
+   slowed by offroad and pulled by the slope, crawls along fences, or slides
+   into the pit (Lakitu then respawns it at the last checkpoint). The pit
+   margins reduced this but did not remove it. The owner's terrain decision
+   (§9) will matter here.
+5. **Steering has no speed control.** Bots go flat out through tight sections
+   and overshoot near edges. The steer point can also flicker when
+   visibility along the chain changes.
+6. **Stuck detection is speed-based.** A bot rocking back and forth (speed 1
+   to 11) never counts as stuck.
+   - *Missing:* progress-based detection (no drop in route distance for a few
+     seconds) with a local reaction, such as reversing, picking another chain
+     cell, or temporarily penalizing the cells it is stuck in.
+7. **Not modelled:** polyobjects, moving 3D floors, floors moved by linedef
+   executors, springs, zoom tubes, boost panels and ramp launches. The jump
+   reach assumes a flat launch, so ramp jumps that land higher than the
+   take-off are missing.
+8. **Assumption:** checkpoints are numbered in track order. True for the
+   stock maps (the anti-skip rule depends on it), but not checked.
+9. **Only MAP01 was tested.**
+
+*Approaches tried and replaced.* Kept here so they are not retried.
+
+| Tried | What went wrong | Replaced by |
+|---|---|---|
+| Plain distance fields to each target | Routes ignore track direction: from checkpoint 6, the "nearest" target was reached by driving backwards | One-way gates |
+| One-way gates for every other gate | Bots start behind the finish line, so checkpoint 1 was sealed off | The previous gate in lap order is let through |
+| Target = closest allowed target | Bots chased shortcuts to higher checkpoints that they could not drive | Lowest-numbered allowed target with a route |
+| No commitment to a target | The target flipped between two allowed ones, and bots turned back and forth at the top of the jump ramp | `navchoice` commitment |
+| Pits passable at a cost, heights ignored over pits | The graph let karts climb out of a pit onto a 700-unit-high ramp | Pits blocked, plus explicit jump edges |
+| Jump edges with no physics limit | 4,373 jumps, many impossible; bots hovered at take-offs | Landing lower than take-off, plus a fall-time reach limit |
+| One centre trace per move | It slipped through a vertex at a pit corner, so the graph crossed the pit on the ground | Two offset traces at the kart's radius |
+| Solid midtextures ignored | Bots pinned against rope fences | Effect 4 midtexture rule |
+| 3D floors ignored | MAP01's bridge over water looked like a pit; bots got stuck at the cliff fence beside it | `K_NavSurfaceAt` |
+| Lifting off the throttle on any sharp turn | Slow karts rolled back down slopes | Lift off only above 25 units/tic |
+
+*Next steps:*
+1. Apply the jump fix (item 1).
+2. Investigate checkpoint 9 (item 2).
+3. Add progress-based stuck handling (item 6).
+4. Test more stock maps; MAP01 is a hard first map (bridge, jump, pits,
+   fences).
+
+Build cost on MAP01: about 330 ms at the first bot tic (56,789 cells, 292
+jumps, 10 targets). That is acceptable during the countdown, but large maps
+should be measured.
+
+**Phase 3: drifting, items, difficulty.**
+- Implement [§5.3](#53-driving-behavior) drifting, [§5.4](#54-items) and
+  [§5.5](#55-difficulty).
+- Behavior and difficulty follow what the owner approves from the proposals in
+  §5.3 to §5.5.
+- **Done when:** the owner signs off on how the bots feel.
+
+**Phase 4: Offline mode front end.**
+- Add bot options to Multiplayer → Offline, plus any pause-menu and
+  post-race changes the owner approves.
+- The menu and flow follow the owner's decisions on [§6](#6-offline-mode-user-experience).
+- Add guards G3, G7 and G8. Remove or hide the developer command.
+- **Done when:** the full flow works from Multiplayer → Offline and back. Records,
+  unlocks and stats behave as described in [§6.3](#63-records-unlocks-and-stats).
+
+**Phase 2c: optimal line and noisy following.**
+- Implement 5.2.7 steps 3 and 4: the per-map optimal line, its speed profile,
+  and per-bot lines with widened curves, followed with pure pursuit.
+- Per-bot widening and the challenger/cohort rules follow §5.6.
+- **Done when:** bots complete races on stock maps following the computed
+  line, without driving identically, and replays stay in sync.
+
+**Phase 5: optional line refinements.**
+- Improve the line with waypoints, staff ghosts or the player's replays where
+  they exist ([§5.2.7](#527-design-an-optimal-line-followed-with-noise) step 5).
+
+**Later:** Grand Prix and cups, Lua access to `racebot` and the AI hooks,
+Battle bots, removal of the legacy `b_bot.c`.
+
+---
+
+## 8. Testing and verification
+
+**Online unchanged (every phase).**
+- `git diff` must show no changes to packet structs, `PACKETVERSION`, `XD_*`
+  ids, netsave (`p_saveg.c`), netvar definitions or `DEMOVERSION`. Any change
+  to `d_clisrv.c`, `d_netcmd.c` or `g_game.c` must be one of the labeled
+  categories in [§2](#2-the-hard-rule-online-is-untouched).
+- Host with the modified build and join with an unmodified build of the base
+  commit, and the other way around. Play a full race, a map change and a vote
+  with no desync, kick or resynch.
+- An online replay recorded before the change still plays back in sync.
+
+**Offline.**
+- Bots: 0, 1, 7, and the maximum the menu allows.
+- Maps with full waypoints, sparse waypoints (MAP21, MAP33) and no waypoints.
+- Sprint maps (`LF_SECTIONRACE`).
+- A race completes, the intermission awards points, the next map starts with
+  score carried over, and quitting mid-race returns to the menu.
+- A recorded Offline replay plays back in sync to the end.
+- Time Attack still works and its records and ghosts are unaffected.
+- The offline splitscreen server (existing mode) is unchanged.
+- No out-of-bounds access: run a debug build with AddressSanitizer through a
+  full session. A sanitizer build option for CMake may be needed.
+
+---
+
+## 9. Open questions
+
+Decide these before or during the phase that needs them. Move each answer to
+the decision log.
+
+### Game design (owner decides)
+
+1. **Bot behavior and difficulty.** One default difficulty for now. Accept,
+   change or replace the proposals in
+   §5.3 to §5.5.
+2. **Offline menu and flow.** Which options, their ranges and defaults, the
+   pause menu, and what happens after a race (§6.1, §6.2).
+3. **Bot count limit.** The engine supports up to 15 bots (`MAXPLAYERS` is 16).
+4. **Grand Prix / cups.** Do we want them eventually? The answer affects
+   whether the offline state in `k_bot.c` should already track a map sequence.
+5. **Offline-specific rewards.** Any later rewards on top of what the game
+   already allows.
+6. **Choosing challengers** (§5.6): leaning toward random per session; to
+   be confirmed.
+7. **Shortcuts and risk:** how willing bots are to take offroad, jumps or
+   routes near pits.
+
+### Technical (can be decided during the work)
+
+8. **Optional line refinements (Phase 5):** which sources to use (waypoints,
+   staff ghosts, the player's Time Attack replays). If a source changes what
+   the player sees or does (for example, needing Time Attack runs first), it
+   goes to the owner.
+9. **Legacy cleanup.** Should `b_bot.c`, `botskin`/`botingame`, `player_t.bot`
+   and the `BotTiccmd`/`BotAI` Lua hooks be removed after Offline ships?
+   Removing `player_t.bot` changes the Lua API (`player.bot` is readable), so it
+   needs care.
+10. **Lua.** Should `player.racebot` be exposed read-only, and should Lua be
+   allowed to override bot ticcmds (a new hook)?
+
+---
+
+## 10. Decision log
+
+| Date | Decision | Why |
+|---|---|---|
+| 2026-12-16 | Bots exist only in a new Offline mode, and online multiplayer is untouched | Requirement. Avoids protocol, compatibility and fairness problems. |
+| 2026-12-16 | Do not reuse `player_t.bot` or `b_bot.c`; add `player_t.racebot` | `bot` blocks starposts, laps, linedef triggers and respawn ([§3.1](#31-the-legacy-bot-code-and-why-we-do-not-use-it)) |
+| 2026-12-16 | Offline sessions use `netgame=0`, `multiplayer=1`, `modeattacking=NONE` | Reuses the offline-server flow: HUD, points, intermission, no record writes |
+| 2026-12-16 | Bots are nodeless slots (`playernode=UINT8_MAX`) created by a direct call, not a new `XD_` command | Keeps the network protocol unchanged |
+| 2026-12-16 | Bot ticcmds are injected in `G_Ticker` after the `netcmds` copy | Deterministic, recorded in replays for free, skipped on playback |
+| 2026-12-16 | AI uses a private PRNG, is read-only toward the world, and the simulation never branches on `racebot` | Keeps replays in sync. Rules out physics rubber-banding. |
+| 2026-12-16 | Navigation in stages: checkpoint waypoints first, racing lines from ghosts later | The maps have no racing-line data; get the pipeline working before line quality |
+| 2026-12-16 | Game design is decided by the project owner; agents only propose | Owner's instruction |
+| 2026-12-16 | **Owner:** Offline races allow every emblem, unlock and stat the game allows today; Offline-specific rewards may come later | Owner's decision; guards G4 and G5 dropped |
+| 2026-12-16 | **Owner:** bots fill the grid in the existing Multiplayer → Offline mode; no new main-menu entry | Owner's decision; that mode already covers offline races, including splitscreen |
+| 2026-12-16 | Bots are added and removed in `Got_Mapcmd` before `G_InitNew`, not in `D_MapChange` | Runs on every map change in command order after human slots are assigned, and before level setup and demo start |
+| 2026-12-16 | The offline flag and the stale `racebot` flags are cleared in `CL_Reset` and `SV_StartSinglePlayerServer` | `SV_ResetServer` does not clear `players[]`, and netsave doesn't write `racebot` |
+| 2026-12-16 | G1 and G2 test `racebot`, not `playernode == UINT8_MAX` | Online clients can see other players with no node, so a `playernode` test would change client behavior |
+| 2026-12-16 | Bots only in Race; Battle gets 0 bots | The bots know nothing about Battle; changing this is a game-design call |
+| 2026-12-16 | **Owner:** Phase 2 is only "bots execute commands and move", with no logical navigation; navigation becomes Phase 2b | Owner's decision |
+| 2026-12-16 | **Owner:** bots should be adaptive and able to drive any course, including modded ones (not the current focus) | Owner's goal; navigation is built only from data every race map must have (§5.2) |
+| 2026-12-16 | **Owner:** "adaptive" means an agnostic algorithm: it computes an optimal line for any course, and bots follow it with noise for dynamism. No learning between races. | Owner's definition; shapes §5.2.7. Implemented in Phase 2c, not 2b. |
+| 2026-12-16 | **Owner:** in each race, at least three challengers stay near the optimal line; the rest open the curves more (graded, harder bots widen less); no weaving | Owner's decision; §5.6. Variation comes from per-bot widened lines, not lateral noise (§5.2.7 step 4). |
+| 2026-12-16 | **Owner:** with fewer than three bots, all are challengers | Owner's decision; §5.6 |
+| 2026-12-16 | **Owner:** widening is set by curve radius: challengers 1.2× the optimal radius, non-challengers 2.0× (provisional) | Owner's decision; §5.6, applied in §5.2.7 step 4. Two tiers for now. |
+| 2026-12-16 | **Owner:** one default difficulty for now | Owner's decision; §5.5 stays a proposal |
+| 2026-12-16 | **Owner:** Phase 2b scope is routing between the course's sectors, avoiding walls and death pits, with no terrain modifiers; done when bots finish 3 laps | Owner's decision |
+| 2026-12-16 | Phase 2b uses a uniform grid, not BSP subsectors | Vanilla subsectors lack the edges along BSP splits (minisegs), so their adjacency is incomplete. A grid flood from the starts is simple and naturally ignores the void. |
+| 2026-12-16 | Track direction comes from one-way checkpoint gates; targets are the lowest allowed checkpoint number with a route | Plain distance fields and "closest target" sent bots backwards or after shortcuts (§7, Phase 2b) |
+| 2026-12-16 | Death pits are blocked; gaps are crossed only by jump edges limited by landing height and fall-time reach | Treating pits as passable produced impossible routes |
+| 2026-12-16 | 3D floors: one drivable surface per point (the highest reachable solid surface), one height per cell | Needed for bridges such as MAP01's. Layered cells are left for later. |
+| 2026-12-16 | Per-bot AI state is kept in `k_bot.c`, not `player_t` | It is not simulation state. Keeping it out of `player_t` avoids touching netsave, demos and `G_PlayerReborn`. |
+
+---
+
+## 11. Progress log
+
+Add an entry per working session: date, who, what changed, what's next.
+
+| Date | Phase | Notes |
+|---|---|---|
+| 2026-12-16 | 0 | Researched bots, sessions, ticcmd flow, navigation data and menus. Wrote this document. No code changed. |
+| 2026-12-16 | 0 | Separated game design (owner decides) from technical design. Applied the owner's emblem and unlock decision. |
+| 2026-12-16 | 1 | Phase 1 done: nodeless bot slots in Multiplayer → Offline, input hook, G1 and G2, developer `offlinebots` variable and `offlinerace` command. Verified headless; see §7. Next: interactive check through the menu, then Phase 2 (driving). |
+| 2026-12-16 | 2 | Phase 2 done: bots accelerate, wander-steer, reverse when stuck and use items. Replay playback stays in sync. Next: owner testing, then Phase 2b (navigation) per owner decisions. |
+| 2026-12-16 | 2b | Inventoried what exists for a pathfinder (engine, geometry, terrain, stock map counts) and rewrote §5.2 around a region graph oriented by starposts and the finish line. No code changed. |
+| 2026-12-16 | 2b | Recorded the owner's definition of "adaptive" (agnostic optimal line plus noisy following). Rewrote §5.2.7 and added Phase 2c. No code changed. |
+| 2026-12-16 | 2b | Recorded the owner's bot-field rules (at least three challengers, graded curve widening, no weaving) as §5.6, and changed §5.2.7 step 4 from lateral noise to per-bot widened lines. No code changed. |
+| 2026-12-16 | 2b | Recorded: all bots are challengers when there are fewer than three; radius multipliers 1.2 / 2.0; one default difficulty; challenger choice leaning random per session (explained what a session is). No code changed. |
+| 2026-12-16 | 2b | Built the pathfinder (`k_botnav.c`): grid flood, walls, steps, fences, 3D floors, blocked pits with jump edges, one-way gates, lap-rule targets. On MAP01 bots reach checkpoint 8 of 9 but no full lap yet. Paused by the owner; status, failures with causes, and approaches already tried are in §7, Phase 2b. |

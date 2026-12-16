@@ -49,6 +49,7 @@
 #include "m_cond.h"
 #include "m_anigif.h"
 #include "k_kart.h" // SRB2kart
+#include "k_bot.h" // offline race bots
 #include "y_inter.h"
 #include "fastcmp.h"
 #include "m_perfstats.h"
@@ -960,6 +961,9 @@ void D_RegisterClientCommands(void)
 	CV_RegisterVar(&cv_fakelocalskin);
 
 	CV_RegisterVar(&cv_showlocalskinmenus);
+
+	// offline race bots
+	K_RegisterBotCvars();
 
 	CV_RegisterVar(&cv_replaysearchrate);
 	CV_RegisterVar(&cv_showfocuslost);
@@ -2908,6 +2912,11 @@ static void Got_Mapcmd(UINT8 **cp, INT32 playernum)
 
 	demo.savemode = (cv_recordmultiplayerdemos.value == 2) ? DSM_WILLAUTOSAVE : DSM_NOTSAVING;
 	demo.savebutton = 0;
+
+	// Offline-gated: fill the grid with race bots before the level loads,
+	// so they get start spots and are in the demo header.
+	K_UpdateRaceBots();
+
 	G_InitNew(pencoremode, mapname, resetplayer, skipprecutscene);
 
 	if (demo.timing)

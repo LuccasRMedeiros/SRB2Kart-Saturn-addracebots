@@ -71,6 +71,7 @@
 #include "i_sound.h"
 #include "k_kart.h" // SRB2kart
 #include "k_stats.h" // SRB2kart
+#include "k_bot.h" // offline race bots
 #include "d_player.h" // KITEM_ constants
 
 #include "i_joy.h" // for joystick menu controls
@@ -10166,10 +10167,12 @@ static void M_StartServer(INT32 choice)
 		paused = false;
 		SV_StartSinglePlayerServer();
 		multiplayer = true; // yeah, SV_StartSinglePlayerServer clobbers this...
+		K_SetOfflineRace(true); // may contain race bots (k_bot.c)
 		D_MapChange(cv_nextmap.value, cv_newgametype.value, (boolean)cv_kartencore.value, 1, 1, false, false);
 	}
 	else
 	{
+		K_SetOfflineRace(false);
 		D_MapChange(cv_nextmap.value, cv_newgametype.value, (boolean)cv_kartencore.value, 1, 1, false, false);
 		COM_BufAddText("dummyconsvar 1\n");
 	}

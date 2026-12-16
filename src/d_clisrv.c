@@ -47,6 +47,7 @@
 #include "lua_script.h"
 #include "lua_hook.h"
 #include "k_kart.h"
+#include "k_bot.h" // offline race bots
 #include "s_sound.h" // sfx_syfail
 #include "m_perfstats.h"
 #include "d_main.h"
@@ -3374,6 +3375,8 @@ void CL_Reset(void)
 	}
 	D_CloseConnection(); // netgame = false
 	multiplayer = false;
+	K_SetOfflineRace(false);
+	K_ClearRaceBots();
 	servernode = 0;
 	server = true;
 	doomcom->numnodes = 1;
@@ -3763,6 +3766,14 @@ static void Got_KickCmd(UINT8 **p, INT32 playernum)
 
 	pnum = READUINT8(*p);
 	msg = READUINT8(*p);
+
+	// Offline-gated: race bots have no node, and the code below indexes
+	// node arrays with playernode[pnum]. Just remove the bot.
+	if (pnum < MAXPLAYERS && players[pnum].racebot)
+	{
+		CL_RemovePlayer(pnum, KR_KICK);
+		return;
+	}
 
 	if (pnum == serverplayer && IsPlayerAdmin(playernum))
 	{
@@ -4667,6 +4678,7 @@ void SV_StartSinglePlayerServer(void)
 	netgame = false;
 	multiplayer = false;
 	gametype = GT_RACE; //srb2kart
+	K_SetOfflineRace(false); // the offline menu sets it again afterwards
 
 	// no more tic the game with this settings!
 	SV_StopServer();
@@ -6504,7 +6516,10 @@ static inline void PingUpdate(void)
 	{
 		for (i = 0; i < MAXPLAYERS; i++)
 		{
-			if (!playeringame[i] || P_IsLocalPlayer(&players[i])) // should be P_IsMachineLocalPlayer for DRRR
+			// Offline-gated: race bots have no node (playernode == UINT8_MAX),
+			// so nettics[playernode[i]] would read out of bounds.
+			if (!playeringame[i] || P_IsLocalPlayer(&players[i]) // should be P_IsMachineLocalPlayer for DRRR
+				|| players[i].racebot)
 			{
 				pingtimeout[i] = 0;
 				continue;
