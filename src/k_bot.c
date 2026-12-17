@@ -35,6 +35,7 @@
 #include "k_bot.h"
 #include "k_botnav.h"
 #include "r_main.h" // R_PointToAngle2
+#include "d_main.h" // srb2home
 
 // Phase 1 developer knob: number of bots in an offline race. How the player
 // picks this (menu, range, default) is a game-design decision still open,
@@ -42,8 +43,11 @@
 static CV_PossibleValue_t offlinebots_cons_t[] = {{0, "MIN"}, {MAXPLAYERS-1, "MAX"}, {0, NULL}};
 consvar_t cv_offlinebots = {"offlinebots", "0", 0, offlinebots_cons_t, NULL, 0, NULL, NULL, 0, 0, NULL};
 
-// Developer: prints each bot's navigation state once a second.
-consvar_t cv_botdebug = {"botdebug", "Off", 0, CV_OnOff, NULL, 0, NULL, NULL, 0, 0, NULL};
+// Developer: "events" prints race events (checkpoints, laps, finish, stalls,
+// setbacks, falls); "on" also prints each bot's navigation state once a
+// second. See docs/RACING_BOT.md §8.1.
+static CV_PossibleValue_t botdebug_cons_t[] = {{0, "Off"}, {1, "Events"}, {2, "On"}, {0, NULL}};
+consvar_t cv_botdebug = {"botdebug", "Off", 0, botdebug_cons_t, NULL, 0, NULL, NULL, 0, 0, NULL};
 
 static boolean offlineraceactive = false;
 
@@ -64,6 +68,20 @@ typedef struct
 	SINT8 throwdir;     // 1 forward, -1 backward, 0 neutral (held between presses)
 	tic_t stucktics;    // tics spent nearly stopped while trying to drive
 	tic_t reversetics;  // tics left of backing up after being stuck
+
+	// Progress tracking (docs/RACING_BOT.md §7, Phase 2b). Progress is the
+	// route distance to the current target going down. Reset whenever the
+	// target, checkpoint or lap changes, and during the countdown.
+	INT32 progtarget;   // target the distances below refer to
+	INT32 progsp, proglaps;
+	UINT32 bestdist;    // lowest route distance seen for this target
+	tic_t stalltics;    // tics free to drive without a new bestdist
+	UINT8 stallrow;     // stalls in a row with no progress in between
+	boolean respawning; // k_respawn was set last tic
+	boolean afterfall;  // respawned and not yet measured since
+	boolean finished;
+	tic_t segstart;     // leveltime when the last checkpoint or lap was passed
+	UINT16 numstalls, numsetbacks, numfalls; // per race, for the summary
 } botstate_t;
 
 static botstate_t botstate[MAXPLAYERS];
@@ -88,6 +106,7 @@ static void K_ResetBotState(INT32 slot)
 {
 	memset(&botstate[slot], 0, sizeof (botstate_t));
 	botstate[slot].attacktimer = (tic_t)K_BotRange(TICRATE, 3*TICRATE);
+	botstate[slot].progtarget = -2; // forces a reset on first measurement
 }
 
 // TEMPORARY developer command (Phase 1): starts an offline race without the
@@ -133,11 +152,24 @@ static void Command_OfflineRace_f(void)
 	M_ClearMenus(true);
 }
 
+// Developer: writes the navigation grid of the current map to a file in the
+// game's home folder. Usage: botnavdump [file], default botnav.txt.
+static void Command_BotNavDump_f(void)
+{
+	if (gamestate != GS_LEVEL)
+	{
+		CONS_Printf("botnavdump: start a map first\n");
+		return;
+	}
+	K_BotNavDump(va("%s" PATHSEP "%s", srb2home, COM_Argc() > 1 ? COM_Argv(1) : "botnav.txt"));
+}
+
 void K_RegisterBotCvars(void)
 {
 	CV_RegisterVar(&cv_offlinebots);
 	CV_RegisterVar(&cv_botdebug);
 	COM_AddCommand("offlinerace", Command_OfflineRace_f);
+	COM_AddCommand("botnavdump", Command_BotNavDump_f);
 }
 
 void K_SetOfflineRace(boolean active)
@@ -286,6 +318,191 @@ void K_UpdateRaceBots(void)
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Progress tracking (docs/RACING_BOT.md §7, Phase 2b, step 1).
+//
+// A stall is BOT_STALLTICS of driving freely without getting closer to the
+// target along the route; the bot then backs out. A setback is the route
+// distance jumping up by more than BOT_SETBACK (e.g. knocked back, or wrong
+// way). Falls (Lakitu respawns) are reported on their own. All of them are
+// printed with "botdebug events" and counted for the summary at the finish,
+// so a console log tells where bots lose time.
+// ---------------------------------------------------------------------------
+
+#define BOT_STALLTICS (3*TICRATE)
+#define BOT_SETBACK   300 // route cost, about 30 cells
+
+static void K_BotEvent(player_t *player, const char *fmt, ...)
+{
+	va_list argptr;
+	char msg[200];
+	INT32 t = (INT32)leveltime - (INT32)starttime;
+
+	if (cv_botdebug.value < 1)
+		return;
+
+	va_start(argptr, fmt);
+	vsnprintf(msg, sizeof msg, fmt, argptr);
+	va_end(argptr);
+
+	if (t < 0)
+		t = 0;
+	CONS_Printf("botev %3d.%ds bot %d (%s) @%d,%d sp=%d lap=%d: %s\n",
+		t / TICRATE, (t % TICRATE) * 10 / TICRATE,
+		(INT32)(player - players), player_names[player - players],
+		player->mo ? player->mo->x >> FRACBITS : 0, player->mo ? player->mo->y >> FRACBITS : 0,
+		player->starpostnum, player->laps, msg);
+}
+
+static void K_BotResetProgress(player_t *player, botstate_t *bot)
+{
+	bot->progtarget = -2;
+	bot->progsp = player->starpostnum;
+	bot->proglaps = player->laps;
+	bot->bestdist = UINT32_MAX;
+	bot->stalltics = 0;
+	bot->stallrow = 0;
+	bot->respawning = bot->afterfall = bot->finished = false;
+	bot->segstart = starttime;
+	bot->numstalls = bot->numsetbacks = bot->numfalls = 0;
+}
+
+// Called every racing tic, after the steering query. Returns true when the
+// bot has just stalled and should back out.
+static boolean K_BotTrackProgress(player_t *player, botstate_t *bot)
+{
+	INT32 target, node;
+	UINT32 dist;
+
+	// Ticcmds are still built while the race ends and during the
+	// intermission, with leveltime frozen; there is nothing to measure.
+	if (gamestate != GS_LEVEL)
+		return false;
+
+	if (player->exiting)
+	{
+		if (!bot->finished)
+		{
+			INT32 seg = (INT32)(leveltime - bot->segstart);
+			bot->finished = true;
+			K_BotEvent(player, "finish (+%d.%ds), stalls=%d setbacks=%d falls=%d",
+				seg / TICRATE, (seg % TICRATE) * 10 / TICRATE,
+				bot->numstalls, bot->numsetbacks, bot->numfalls);
+		}
+		return false;
+	}
+
+	// Falling into a pit: Lakitu carries the bot back to its last checkpoint.
+	// Nothing to measure until it drives again.
+	if (player->kartstuff[k_respawn])
+	{
+		if (!bot->respawning)
+		{
+			bot->numfalls++;
+			K_BotEvent(player, "fall (respawn)");
+		}
+		bot->respawning = bot->afterfall = true;
+		return false;
+	}
+	bot->respawning = false;
+
+	if (player->laps != bot->proglaps || player->starpostnum != bot->progsp)
+	{
+		// With the time since the previous checkpoint, so slow sections show
+		// up even when the bot never stalls outright.
+		INT32 seg = (INT32)(leveltime - bot->segstart);
+		if (player->laps != bot->proglaps)
+			K_BotEvent(player, "lap %d done (+%d.%ds)", player->laps, seg / TICRATE, (seg % TICRATE) * 10 / TICRATE);
+		else
+			K_BotEvent(player, "checkpoint %d (+%d.%ds)", player->starpostnum, seg / TICRATE, (seg % TICRATE) * 10 / TICRATE);
+		bot->segstart = leveltime;
+		bot->progsp = player->starpostnum;
+		bot->proglaps = player->laps;
+		bot->progtarget = -2;
+	}
+
+	dist = K_BotNavProgress(player, &target, &node);
+
+	// New target: start measuring from here.
+	if (target != bot->progtarget)
+	{
+		bot->progtarget = target;
+		bot->bestdist = dist;
+		bot->stalltics = 0;
+		bot->stallrow = 0;
+		bot->afterfall = false;
+		return false;
+	}
+
+	if (dist != UINT32_MAX)
+	{
+		boolean afterfall = bot->afterfall;
+		bot->afterfall = false;
+
+		if (bot->bestdist == UINT32_MAX || dist < bot->bestdist)
+		{
+			bot->bestdist = dist;
+			bot->stalltics = 0;
+			bot->stallrow = 0;
+			return false;
+		}
+
+		if (dist > bot->bestdist + BOT_SETBACK)
+		{
+			// After a fall the loss is expected and already reported.
+			if (!afterfall)
+			{
+				bot->numsetbacks++;
+				K_BotEvent(player, "setback, target=%d dist %u -> %u",
+					target, bot->bestdist, dist);
+			}
+			bot->bestdist = dist;
+			bot->stalltics = 0;
+			return false;
+		}
+	}
+
+	// Only count time the bot could have spent driving.
+	if (bot->reversetics
+		|| player->kartstuff[k_spinouttimer]
+		|| player->kartstuff[k_squishedtimer]
+		|| player->powers[pw_nocontrol])
+		return false;
+
+	if (++bot->stalltics < BOT_STALLTICS)
+		return false;
+
+	bot->stalltics = 0;
+	if (bot->stallrow < UINT8_MAX)
+		bot->stallrow++;
+	bot->numstalls++;
+	K_BotEvent(player, "stall #%d in a row, target=%d node=%d best=%u now=%u speed=%d",
+		bot->stallrow, target, node, bot->bestdist, dist, player->speed >> FRACBITS);
+	return true;
+}
+
+// Back up for 'tics' at full lock: toward the route (or a random side if
+// there is none), or away from it when 'flip' is set.
+static void K_BotStartReverse(player_t *player, botstate_t *bot, tic_t tics, boolean flip)
+{
+	fixed_t tx, ty;
+	INT16 side;
+
+	bot->stucktics = 0;
+	bot->reversetics = tics;
+
+	if (K_BotNavGetTarget(player, &tx, &ty))
+	{
+		INT32 deg = (INT32)(R_PointToAngle2(player->mo->x, player->mo->y, tx, ty) - player->mo->angle) / (INT32)ANG1;
+		side = (INT16)(deg >= 0 ? KART_FULLTURN : -KART_FULLTURN);
+	}
+	else
+		side = (INT16)(K_BotRange(0, 1) ? KART_FULLTURN : -KART_FULLTURN);
+
+	bot->steertarget = bot->steer = flip ? -side : side;
+	bot->steertimer = tics;
+}
+
 // Phase 2b: bots follow the route from k_botnav.c toward their next
 // checkpoint (or the finish line), back out when stuck, and press the item
 // button at random intervals. If no route is known from where they are, they
@@ -316,6 +533,11 @@ void K_BuildBotTiccmd(player_t *player, ticcmd_t *cmd)
 	// No input during the countdown: holding accelerate too early stalls the
 	// kart at the start (k_boostcharge). Bots simply go when the race starts.
 	racing = (leveltime >= starttime && !player->exiting);
+
+	if (leveltime < starttime)
+		K_BotResetProgress(player, bot); // every map has a countdown
+	else if (player->exiting)
+		K_BotTrackProgress(player, bot); // reports the finish once
 
 	if (racing)
 	{
@@ -356,24 +578,22 @@ void K_BuildBotTiccmd(player_t *player, ticcmd_t *cmd)
 			&& !player->powers[pw_nocontrol]
 			&& player->speed < 4*player->mo->scale)
 		{
+			// Back out turning hard toward the route.
 			if (++bot->stucktics > TICRATE)
-			{
-				bot->stucktics = 0;
-				bot->reversetics = TICRATE;
-				// Back out turning hard: toward the route if there is one,
-				// otherwise to a random side.
-				if (K_BotNavGetTarget(player, &tx, &ty))
-				{
-					INT32 deg = (INT32)(R_PointToAngle2(player->mo->x, player->mo->y, tx, ty) - angle) / (INT32)ANG1;
-					bot->steertarget = bot->steer = (INT16)(deg >= 0 ? KART_FULLTURN : -KART_FULLTURN);
-				}
-				else
-					bot->steertarget = bot->steer = (INT16)(K_BotRange(0, 1) ? KART_FULLTURN : -KART_FULLTURN);
-				bot->steertimer = TICRATE;
-			}
+				K_BotStartReverse(player, bot, TICRATE, false);
 		}
 		else
 			bot->stucktics = 0;
+
+		// --- progress: stalled without getting closer along the route ---
+		// Moving but not progressing (rocking, crawling along a fence,
+		// sliding down a slope) is missed by the speed check above. Back out
+		// longer each time, and to alternating sides.
+		if (K_BotTrackProgress(player, bot))
+		{
+			UINT8 row = min(bot->stallrow, 3);
+			K_BotStartReverse(player, bot, TICRATE + (row - 1) * TICRATE/2, !(row & 1));
+		}
 
 		// --- throttle ---
 		if (bot->reversetics > 0)

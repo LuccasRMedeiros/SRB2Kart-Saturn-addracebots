@@ -65,18 +65,27 @@
 
 #define COST_STRAIGHT 10
 #define COST_DIAGONAL 14
-#define COST_WALL     20 // extra cost to enter a cell next to a wall or pit edge
+#define WALL_MARGIN   4  // cells of extra margin kept from walls
+// Extra cost to enter a cell, by distance from the nearest wall or pit edge.
+// Fading over several cells keeps routes off walls: with only the cell
+// against the wall penalized, routes ran one cell from it and karts scraped
+// along (MAP01's bridge).
+static const UINT32 costwall[WALL_MARGIN] = { 20, 12, 6, 3 };
 #define COST_JUMP     40 // extra cost of a jump edge
 #define PIT_MARGIN    3  // cells of extra margin kept from pit edges
 static const UINT32 costpit[PIT_MARGIN] = { 80, 40, 20 }; // by distance from the edge
 
+// A node is one drivable surface in one grid cell. A cell can hold several
+// (a bridge and the road under it), linked through 'nextlayer'.
 typedef struct
 {
 	INT16 cx, cy;
-	UINT8 out;   // bit d set: the move to neighbour d is driveable
-	UINT8 flags; // NAVF_*
+	UINT8 flags;   // NAVF_*
 	UINT8 pitdist; // cells from the nearest pit edge, capped at PIT_MARGIN
+	UINT8 walldist; // cells from the nearest wall or pit edge, capped at WALL_MARGIN
 	fixed_t z;     // height of the surface driven on in this cell
+	INT32 nbr[8];  // node reached by the driveable move in direction d, or -1
+	INT32 nextlayer; // next node in the same cell, or -1
 } navnode_t;
 
 typedef struct
@@ -93,7 +102,7 @@ static boolean navfailed = false;
 
 static fixed_t navorgx, navorgy, navcell;
 static INT32 navw, navh;
-static INT32 *navindex = NULL;       // navw*navh, cell -> node, or -1 (-2: blocked by a solid object)
+static INT32 *navindex = NULL;       // navw*navh, cell -> first node (layer list), or -1 (-2: blocked by a solid object)
 static navnode_t *navnodes = NULL;
 static INT32 numnavnodes = 0;
 
@@ -218,6 +227,44 @@ static struct
 	boolean pit;     // blocked because the move enters a pit
 } navtrace;
 
+// Solid midtexture (fences, rails): same rule as P_LineOpening, Effect 4
+// with a valid front midtexture. True if a kart in the opening between
+// 'bottom' and 'top' can neither pass under it nor step over it.
+static boolean K_NavMidtexBlocks(line_t *ld, fixed_t top, fixed_t bottom, fixed_t maxstep)
+{
+	side_t *side;
+	INT32 texnum;
+	fixed_t texheight, textop, texbottom;
+
+	if (!(ld->flags & ML_EFFECT4) || ld->polyobj)
+		return false;
+
+	side = &sides[ld->sidenum[0]];
+	texnum = R_GetTextureNum(side->midtexture);
+	if (!texnum)
+		return false;
+
+	texheight = textures[texnum]->height << FRACBITS;
+
+	if ((ld->flags & ML_EFFECT5) && !side->repeatcnt) // "infinite" repeat
+	{
+		texbottom = bottom + side->rowoffset;
+		textop = top + side->rowoffset;
+	}
+	else if (!!(ld->flags & ML_DONTPEGBOTTOM) ^ !!(ld->flags & ML_EFFECT3))
+	{
+		texbottom = bottom + side->rowoffset;
+		textop = texbottom + texheight*(side->repeatcnt+1);
+	}
+	else
+	{
+		textop = top + side->rowoffset;
+		texbottom = textop - texheight*(side->repeatcnt+1);
+	}
+
+	return (texbottom - bottom < navtrace.height && textop - bottom > maxstep);
+}
+
 static boolean PTR_NavLine(intercept_t *in)
 {
 	line_t *ld;
@@ -271,6 +318,15 @@ static boolean PTR_NavLine(intercept_t *in)
 			navtrace.blocked = navtrace.pit = true;
 			return false;
 		}
+		// A fence along the pit edge stops the jump too. The kart crosses
+		// the line at its take-off height (curz).
+		if (K_NavMidtexBlocks(ld,
+			min(K_NavCeilingAbove(from, x, y, navtrace.curz), K_NavCeilingAbove(to, x, y, navtrace.curz)),
+			navtrace.curz, maxstep))
+		{
+			navtrace.blocked = true;
+			return false;
+		}
 		navtrace.inair = true; // flying over the pit; curz stays the take-off height
 		return true;
 	}
@@ -289,41 +345,10 @@ static boolean PTR_NavLine(intercept_t *in)
 		return false;
 	}
 
-	// Solid midtexture (fences, rails): same rule as P_LineOpening, Effect 4
-	// with a valid front midtexture. Blocked if the kart can neither pass
-	// under it nor step over it.
-	if ((ld->flags & ML_EFFECT4) && !ld->polyobj)
+	if (K_NavMidtexBlocks(ld, top, bottom, maxstep))
 	{
-		side_t *side = &sides[ld->sidenum[0]];
-		INT32 texnum = R_GetTextureNum(side->midtexture);
-
-		if (texnum)
-		{
-			fixed_t texheight = textures[texnum]->height << FRACBITS;
-			fixed_t textop, texbottom;
-
-			if ((ld->flags & ML_EFFECT5) && !side->repeatcnt) // "infinite" repeat
-			{
-				texbottom = bottom + side->rowoffset;
-				textop = top + side->rowoffset;
-			}
-			else if (!!(ld->flags & ML_DONTPEGBOTTOM) ^ !!(ld->flags & ML_EFFECT3))
-			{
-				texbottom = bottom + side->rowoffset;
-				textop = texbottom + texheight*(side->repeatcnt+1);
-			}
-			else
-			{
-				textop = top + side->rowoffset;
-				texbottom = textop - texheight*(side->repeatcnt+1);
-			}
-
-			if (texbottom - bottom < navtrace.height && textop - bottom > maxstep)
-			{
-				navtrace.blocked = true;
-				return false;
-			}
-		}
+		navtrace.blocked = true;
+		return false;
 	}
 
 	navtrace.curz = fto;
@@ -423,7 +448,54 @@ static inline sector_t *K_NavCellSector(INT32 cx, INT32 cy)
 	return R_PointInSubsector(K_NavCellX(cx), K_NavCellY(cy))->sector;
 }
 
-static INT32 K_NavNodeAt(fixed_t x, fixed_t y)
+// Two surfaces in one cell are at least a kart's height apart, so heights
+// within this tolerance are the same surface (they can differ a little when
+// reached from different sides, on slopes).
+#define NAV_LAYERTOL (FixedMul(MAXSTEPMOVE, mapobjectscale))
+
+// The node of cell (cx,cy) for the surface at height z, or -1.
+static INT32 K_NavFindLayer(INT32 cx, INT32 cy, fixed_t z)
+{
+	INT32 n = navindex[cy*navw + cx], best = -1;
+	fixed_t bestdz = NAV_LAYERTOL + 1;
+
+	for (; n >= 0; n = navnodes[n].nextlayer)
+	{
+		fixed_t dz = abs(navnodes[n].z - z);
+		if (dz < bestdz)
+		{
+			bestdz = dz;
+			best = n;
+		}
+	}
+
+	return best;
+}
+
+// The node of cell (cx,cy) an object at height z is on or flying over: the
+// highest surface not above it (plus a step), else the closest one.
+static INT32 K_NavLayerUnder(INT32 cx, INT32 cy, fixed_t z)
+{
+	INT32 n = navindex[cy*navw + cx], under = -1, closest = -1;
+	fixed_t step = NAV_LAYERTOL, closestdz = INT32_MAX;
+
+	for (; n >= 0; n = navnodes[n].nextlayer)
+	{
+		fixed_t dz = abs(navnodes[n].z - z);
+
+		if (navnodes[n].z <= z + step && (under < 0 || navnodes[n].z > navnodes[under].z))
+			under = n;
+		if (dz < closestdz)
+		{
+			closestdz = dz;
+			closest = n;
+		}
+	}
+
+	return (under >= 0) ? under : closest;
+}
+
+static INT32 K_NavNodeAt(fixed_t x, fixed_t y, fixed_t z)
 {
 	INT32 cx, cy;
 
@@ -436,7 +508,7 @@ static INT32 K_NavNodeAt(fixed_t x, fixed_t y)
 	if (cx >= navw || cy >= navh)
 		return -1;
 
-	return navindex[cy*navw + cx];
+	return K_NavLayerUnder(cx, cy, z);
 }
 
 static INT32 K_NavAddNode(INT32 cx, INT32 cy, fixed_t z, INT32 *maxnodes)
@@ -452,11 +524,14 @@ static INT32 K_NavAddNode(INT32 cx, INT32 cy, fixed_t z, INT32 *maxnodes)
 	n = numnavnodes++;
 	navnodes[n].cx = (INT16)cx;
 	navnodes[n].cy = (INT16)cy;
-	navnodes[n].out = 0;
 	navnodes[n].flags = 0;
 	navnodes[n].pitdist = PIT_MARGIN;
+	navnodes[n].walldist = WALL_MARGIN;
 	navnodes[n].z = z;
+	memset(navnodes[n].nbr, 0xFF, sizeof navnodes[n].nbr); // all -1
 
+	// Add to the cell's layer list.
+	navnodes[n].nextlayer = (navindex[cy*navw + cx] >= 0) ? navindex[cy*navw + cx] : -1;
 	navindex[cy*navw + cx] = n;
 	return n;
 }
@@ -493,8 +568,10 @@ static double K_NavJumpReach(fixed_t drop)
 
 // From node u, direction d, where the neighbour is over a pit: look for the
 // first solid cell straight across and add a jump edge to it if the kart can
-// make it: no walls in between, landing lower than the take-off, and the gap
-// short enough to clear at racing speed (K_NavJumpReach).
+// make it: no walls in between, and the gap short enough to clear at racing
+// speed (K_NavJumpReach). An airborne kart still steps up onto a floor up to
+// MAXSTEPMOVE above it (P_TryMove), so the landing may be up to a step above
+// the take-off; that is what lets karts fly over small gaps on level road.
 static void K_NavScanJump(INT32 u, INT32 d, INT32 *maxnodes)
 {
 	INT32 ucx = navnodes[u].cx, ucy = navnodes[u].cy, k;
@@ -520,15 +597,15 @@ static void K_NavScanJump(INT32 u, INT32 d, INT32 *maxnodes)
 
 		// Cell centres sit up to one cell away from the actual edges.
 		gap = FIXED_TO_FLOAT(P_AproxDistance(lx - ux, ly - uy)) - FIXED_TO_FLOAT(navcell);
-		if (gap > K_NavJumpReach(launchz - landz))
+		if (gap > K_NavJumpReach(launchz - landz + maxstep))
 			return;
 
 		if (!K_NavTrace(ux, uy, lx, ly, true, launchz, NULL, NULL))
 			return;
 
-		l = navindex[lcy*navw + lcx];
-		if (l == -2)
+		if (navindex[lcy*navw + lcx] == -2)
 			return; // landing on a solid object
+		l = K_NavFindLayer(lcx, lcy, landz);
 		if (l < 0)
 			l = K_NavAddNode(lcx, lcy, landz, maxnodes);
 
@@ -602,13 +679,14 @@ static void K_NavFlood(void)
 
 		cx = (x - navorgx) / navcell;
 		cy = (y - navorgy) / navcell;
-		if (cx >= navw || cy >= navh || navindex[cy*navw + cx] != -1)
+		if (cx >= navw || cy >= navh || navindex[cy*navw + cx] == -2)
 			continue;
 
 		{
 			sector_t *sec = R_PointInSubsector(x, y)->sector;
 			fixed_t z = P_GetZAt(sec->f_slope, x, y, sec->floorheight);
-			K_NavAddNode(cx, cy, z, &maxnodes);
+			if (K_NavFindLayer(cx, cy, z) < 0)
+				K_NavAddNode(cx, cy, z, &maxnodes);
 		}
 	}
 
@@ -645,26 +723,32 @@ static void K_NavFlood(void)
 				continue;
 			}
 
-			navnodes[u].out |= (UINT8)(1 << d);
-
-			if (navindex[vcy*navw + vcx] < 0)
-				K_NavAddNode(vcx, vcy, vz, &maxnodes);
+			// Same surface already known in that cell, or a new layer.
+			{
+				INT32 v = K_NavFindLayer(vcx, vcy, vz);
+				if (v < 0)
+					v = K_NavAddNode(vcx, vcy, vz, &maxnodes);
+				navnodes[u].nbr[d] = v;
+			}
 		}
 	}
 }
 
-// Distance (in cells, up to PIT_MARGIN) from each node to the nearest pit
-// edge, by a breadth-first search over driveable moves.
-static void K_NavPitMargins(void)
+// Distance in cells from each node to the nearest node flagged 'seed', up to
+// 'cap', by a breadth-first search over driveable moves. Stored in pitdist
+// (pit edges) or walldist (walls, which include pit edges).
+static void K_NavMargins(UINT8 seed, boolean pit, UINT8 cap)
 {
 	INT32 *queue = Z_Malloc(max(1, numnavnodes) * sizeof (INT32), PU_STATIC, NULL);
 	INT32 head = 0, tail = 0, n, d;
 
+#define MARGIN(i) (*(pit ? &navnodes[i].pitdist : &navnodes[i].walldist))
+
 	for (n = 0; n < numnavnodes; n++)
 	{
-		if (navnodes[n].flags & NAVF_PITEDGE)
+		if (navnodes[n].flags & seed)
 		{
-			navnodes[n].pitdist = 0;
+			MARGIN(n) = 0;
 			queue[tail++] = n;
 		}
 	}
@@ -673,24 +757,22 @@ static void K_NavPitMargins(void)
 	{
 		INT32 u = queue[head++];
 
-		if (navnodes[u].pitdist + 1 >= PIT_MARGIN)
+		if (MARGIN(u) + 1 >= cap)
 			continue;
 
 		for (d = 0; d < 8; d++)
 		{
-			INT32 v;
+			INT32 v = navnodes[u].nbr[d];
 
-			if (!(navnodes[u].out & (1 << d)))
-				continue;
-
-			v = navindex[(navnodes[u].cy + navdy[d])*navw + navnodes[u].cx + navdx[d]];
-			if (v >= 0 && navnodes[v].pitdist > navnodes[u].pitdist + 1)
+			if (v >= 0 && MARGIN(v) > MARGIN(u) + 1)
 			{
-				navnodes[v].pitdist = navnodes[u].pitdist + 1;
+				MARGIN(v) = (UINT8)(MARGIN(u) + 1);
 				queue[tail++] = v;
 			}
 		}
 	}
+
+#undef MARGIN
 
 	Z_Free(queue);
 }
@@ -851,8 +933,8 @@ static UINT32 K_NavEnterCost(INT32 node, INT32 dir)
 {
 	UINT32 cost = (dir & 1) ? COST_DIAGONAL : COST_STRAIGHT;
 
-	if (navnodes[node].flags & NAVF_WALL)
-		cost += COST_WALL;
+	if (navnodes[node].walldist < WALL_MARGIN)
+		cost += costwall[navnodes[node].walldist];
 	if (navnodes[node].pitdist < PIT_MARGIN)
 		cost += costpit[navnodes[node].pitdist];
 
@@ -895,23 +977,23 @@ static void K_NavDijkstra(UINT32 *dist, INT32 targetgate, INT32 prevgate)
 			if (vcx < 0 || vcy < 0 || vcx >= navw || vcy >= navh)
 				continue;
 
-			v = navindex[vcy*navw + vcx];
-			if (v < 0)
-				continue;
-
-			// The move v -> u goes in direction (e + 4) & 7.
-			if (!(navnodes[v].out & (1 << ((e + 4) & 7))))
-				continue;
-
-			// Inside another gate: don't leave it.
-			if (sealed && navgate[v] != ugate)
-				continue;
-
-			dv = du + K_NavEnterCost(u, (e + 4) & 7);
-			if (dv < dist[v])
+			// Every layer of that cell whose move in direction (e + 4) & 7
+			// leads to u.
+			for (v = navindex[vcy*navw + vcx]; v >= 0; v = navnodes[v].nextlayer)
 			{
-				dist[v] = dv;
-				K_HeapPush(dv, v);
+				if (navnodes[v].nbr[(e + 4) & 7] != u)
+					continue;
+
+				// Inside another gate: don't leave it.
+				if (sealed && navgate[v] != ugate)
+					continue;
+
+				dv = du + K_NavEnterCost(u, (e + 4) & 7);
+				if (dv < dist[v])
+				{
+					dist[v] = dv;
+					K_HeapPush(dv, v);
+				}
 			}
 		}
 
@@ -935,6 +1017,30 @@ static void K_NavDijkstra(UINT32 *dist, INT32 targetgate, INT32 prevgate)
 	}
 }
 
+// The sector whose gate special applies to node n: the cell's sector when
+// the node is on its floor, or the control sector of the solid 3D floor it
+// is on. A bridge over a checkpoint area is not part of that checkpoint's
+// gate for routing, even though the engine's Starpost Activator triggers
+// anywhere in the sector (harmless there: that checkpoint is already
+// passed). Otherwise the one-way gate rule would seal the bridge.
+static sector_t *K_NavGateSector(INT32 n)
+{
+	fixed_t x = K_NavCellX(navnodes[n].cx), y = K_NavCellY(navnodes[n].cy);
+	sector_t *sec = R_PointInSubsector(x, y)->sector;
+	ffloor_t *rover;
+
+	if (abs(P_GetZAt(sec->f_slope, x, y, sec->floorheight) - navnodes[n].z) <= NAV_LAYERTOL)
+		return sec;
+
+	for (rover = sec->ffloors; rover; rover = rover->next)
+	{
+		if (K_NavSolidFOF(rover) && abs(P_GetFFloorTopZAt(rover, x, y) - navnodes[n].z) <= NAV_LAYERTOL)
+			return rover->master->frontsector;
+	}
+
+	return NULL;
+}
+
 static void K_NavBuildFields(void)
 {
 	INT32 n, t;
@@ -947,8 +1053,8 @@ static void K_NavBuildFields(void)
 	numnavtargets = 0;
 	for (n = 0; n < numnavnodes; n++)
 	{
-		sector_t *sec = K_NavCellSector(navnodes[n].cx, navnodes[n].cy);
-		INT32 s4 = GETSECSPECIAL(sec->special, 4);
+		sector_t *sec = K_NavGateSector(n);
+		INT32 s4 = sec ? GETSECSPECIAL(sec->special, 4) : 0;
 
 		navgate[n] = -1;
 
@@ -977,7 +1083,7 @@ static void K_NavBuildFields(void)
 
 		if (K_NavTargetIndex(mo->health) < 0)
 		{
-			n = K_NavNodeAt(mo->x, mo->y);
+			n = K_NavNodeAt(mo->x, mo->y, mo->z);
 			if (n >= 0)
 			{
 				navgate[n] = mo->health;
@@ -1087,7 +1193,8 @@ static void K_BotNavBuild(void)
 
 	K_NavBlockSolidThings();
 	K_NavFlood();
-	K_NavPitMargins();
+	K_NavMargins(NAVF_PITEDGE, true, PIT_MARGIN);
+	K_NavMargins(NAVF_WALL, false, WALL_MARGIN);
 	K_NavIndexJumps();
 
 	if (numnavnodes > 0)
@@ -1175,12 +1282,8 @@ static INT32 K_NavChain(INT32 n, INT32 t, INT32 *chain, INT32 *jumped)
 
 		for (d = 0; d < 8; d++)
 		{
-			INT32 v;
+			INT32 v = navnodes[n].nbr[d];
 
-			if (!(navnodes[n].out & (1 << d)))
-				continue;
-
-			v = navindex[(navnodes[n].cy + navdy[d])*navw + navnodes[n].cx + navdx[d]];
 			if (v >= 0 && dist[v] < bestd)
 			{
 				bestd = dist[v];
@@ -1227,7 +1330,7 @@ boolean K_BotNavGetTarget(player_t *player, fixed_t *tx, fixed_t *ty)
 	dbg_n = dbg_t = dbg_len = dbg_jumped = -1;
 	ok = K_BotNavGetTargetInternal(player, tx, ty);
 
-	if (cv_botdebug.value && player->mo && leveltime % TICRATE == 0)
+	if (cv_botdebug.value >= 2 && player->mo && leveltime % TICRATE == 0)
 	{
 		UINT32 d = (dbg_n >= 0 && dbg_t >= 0) ? navdist[(size_t)dbg_t * numnavnodes + dbg_n] : NAV_INF;
 		CONS_Printf("bot %d @%d,%d sp=%d lap=%d node=%d target=%d dist=%u chain=%d jump=%d -> %s %d,%d\n",
@@ -1267,6 +1370,28 @@ boolean K_BotNavGetTarget(player_t *player, fixed_t *tx, fixed_t *ty)
 	return ok;
 }
 
+UINT32 K_BotNavProgress(player_t *player, INT32 *target, INT32 *node)
+{
+	INT32 n = -1, t = -1;
+	UINT32 d = NAV_INF;
+
+	if (navbuilt && !navfailed && player->mo)
+	{
+		t = navchoice[player - players].target;
+		if (t >= numnavtargets)
+			t = -1;
+		n = K_NavNodeAt(player->mo->x, player->mo->y, player->mo->z);
+		if (n >= 0 && t >= 0)
+			d = navdist[(size_t)t * numnavnodes + n];
+	}
+
+	if (target)
+		*target = (t >= 0) ? navtargetnum[t] : -1;
+	if (node)
+		*node = n;
+	return d;
+}
+
 static boolean K_BotNavGetTargetInternal(player_t *player, fixed_t *tx, fixed_t *ty)
 {
 	INT32 n, t, len, i, jumped;
@@ -1283,7 +1408,7 @@ static boolean K_BotNavGetTargetInternal(player_t *player, fixed_t *tx, fixed_t 
 	if (navfailed)
 		return false;
 
-	n = K_NavNodeAt(mo->x, mo->y);
+	n = K_NavNodeAt(mo->x, mo->y, mo->z);
 
 	{
 		INT32 pnum = (INT32)(player - players);
@@ -1327,14 +1452,17 @@ static boolean K_BotNavGetTargetInternal(player_t *player, fixed_t *tx, fixed_t 
 
 				if (x < 0 || y < 0 || x >= navw || y >= navh)
 					continue;
-				v = navindex[y*navw + x];
-				if (v < 0 || dist[v] == NAV_INF)
-					continue;
-				dd = P_AproxDistance(K_NavCellX(x) - mo->x, K_NavCellY(y) - mo->y);
-				if (dd < bestdist)
+				for (v = navindex[y*navw + x]; v >= 0; v = navnodes[v].nextlayer)
 				{
-					bestdist = dd;
-					best = v;
+					if (dist[v] == NAV_INF)
+						continue;
+					dd = P_AproxDistance(K_NavCellX(x) - mo->x, K_NavCellY(y) - mo->y)
+						+ abs(navnodes[v].z - mo->z);
+					if (dd < bestdist)
+					{
+						bestdist = dd;
+						best = v;
+					}
 				}
 			}
 		}
@@ -1403,4 +1531,71 @@ static boolean K_BotNavGetTargetInternal(player_t *player, fixed_t *tx, fixed_t 
 	*tx = K_NavCellX(navnodes[chain[i]].cx);
 	*ty = K_NavCellY(navnodes[chain[i]].cy);
 	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Developer dump
+// ---------------------------------------------------------------------------
+
+// Text format, one record per line:
+//   grid <w> <h> <orgx> <orgy> <cell>          (map units)
+//   targets <n> <num0> <num1> ...               (checkpoint numbers, 0 = finish)
+//   blocked <cx> <cy>                           (cell blocked by a solid object)
+//   node <id> <cx> <cy> <z> <flags> <out> <gate> <dist0> <dist1> ...
+//                                               (out: bit d = a move in direction d;
+//                                                several nodes per cell = layers;
+//                                                dist: -1 = no route)
+//   jump <fromid> <toid> <cost>
+void K_BotNavDump(const char *path)
+{
+	FILE *f;
+	INT32 i, t;
+
+	if (!navbuilt)
+		K_BotNavBuild();
+
+	if (navfailed)
+	{
+		CONS_Printf("botnavdump: no navigation data for this map\n");
+		return;
+	}
+
+	f = fopen(path, "w");
+	if (!f)
+	{
+		CONS_Alert(CONS_ERROR, "botnavdump: can't write %s\n", path);
+		return;
+	}
+
+	fprintf(f, "grid %d %d %d %d %d\n", navw, navh, navorgx >> FRACBITS, navorgy >> FRACBITS, navcell >> FRACBITS);
+	fprintf(f, "targets %d", numnavtargets);
+	for (t = 0; t < numnavtargets; t++)
+		fprintf(f, " %d", navtargetnum[t]);
+	fprintf(f, "\n");
+
+	for (i = 0; i < navw*navh; i++)
+		if (navindex[i] == -2)
+			fprintf(f, "blocked %d %d\n", i % navw, i / navw);
+
+	for (i = 0; i < numnavnodes; i++)
+	{
+		INT32 d, out = 0;
+		for (d = 0; d < 8; d++)
+			if (navnodes[i].nbr[d] >= 0)
+				out |= 1 << d;
+		fprintf(f, "node %d %d %d %d %d %d %d", i, navnodes[i].cx, navnodes[i].cy,
+			navnodes[i].z >> FRACBITS, navnodes[i].flags, out, navgate[i]);
+		for (t = 0; t < numnavtargets; t++)
+		{
+			UINT32 d = navdist[(size_t)t * numnavnodes + i];
+			fprintf(f, " %d", d == NAV_INF ? -1 : (INT32)d);
+		}
+		fprintf(f, "\n");
+	}
+
+	for (i = 0; i < numnavjumps; i++)
+		fprintf(f, "jump %d %d %u\n", navjumps[i].from, navjumps[i].to, navjumps[i].cost);
+
+	fclose(f);
+	CONS_Printf("botnavdump: wrote %s (%d cells, %d jumps)\n", path, numnavnodes, numnavjumps);
 }

@@ -27,4 +27,17 @@ void K_BotNavReset(void);
 // Returns false if no route is known from the bot's position.
 boolean K_BotNavGetTarget(player_t *player, fixed_t *tx, fixed_t *ty);
 
+// Progress measure for stall and setback detection: the route cost from the
+// bot's cell to the target it is committed to (10 per straight cell). It
+// goes down as the bot drives the route. Call after K_BotNavGetTarget in the
+// same tic. Returns UINT32_MAX when unknown (off the grid, or no route).
+// *target gets the target's checkpoint number (0 = finish line, -1 = none),
+// *node the bot's grid cell (-1 = off the grid). Either may be NULL.
+UINT32 K_BotNavProgress(player_t *player, INT32 *target, INT32 *node);
+
+// Developer: writes the current map's navigation grid to a text file
+// (format in the function), building it first if needed. For offline
+// inspection only; see docs/RACING_BOT.md §8.1.
+void K_BotNavDump(const char *path);
+
 #endif

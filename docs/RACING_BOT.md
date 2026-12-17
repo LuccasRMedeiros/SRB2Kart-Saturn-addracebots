@@ -824,13 +824,23 @@ How it was verified (headless, scratch `HOME`):
   played back in full with no "Demo playback has desynced" warnings. Those
   warnings cover the RNG check and the per-player position check.
 
-**Phase 2b: pathfinder ([§5.2](#52-navigation-a-pathfinder-for-any-course)). IN PROGRESS, paused 2026-12-16.**
+**Phase 2b: pathfinder ([§5.2](#52-navigation-a-pathfinder-for-any-course)). DONE, 2026-12-17 (MAP01).**
 
 Scope set by the owner: compute the route between the course's sectors, avoid
-walls and death pits, ignore other terrain modifiers. **Done when** bots
-finish 3 laps. **Not done yet:** on MAP01 the bots now pass checkpoints 1 to 8
-of 9 (about 59 s in), but in the latest build no bot completed a lap. See
-"What does not work yet" below.
+walls and death pits, ignore other terrain modifiers. **Phase 2b targets MAP01
+only** (owner decision, 2026-12-17). The code must not contain MAP01-specific
+hacks, but only MAP01 is tested and fixed in this phase. **Done when** bots
+finish 3 laps on MAP01. Other maps come after that (see "After Phase 2b"
+below). How to run the test: [§8.1](#81-running-a-race-with-bots-developer-commands).
+**Done:** bots finish 3 laps on MAP01: 41 of 42 over 6 headless races of 7
+bots, and confirmed by the owner's own test (2026-12-17). The owner closed
+the phase with step 4 dropped, because pits are no longer a problem (see
+"Next steps" below). Phase 2c has **not** been started (owner decision,
+2026-12-17).
+
+*History:* when the phase was paused on 2026-12-16, bots passed checkpoints
+1 to 8 of 9 but no bot completed a lap. The list "What does not work yet"
+below is from that time; each item now says whether it was fixed.
 
 *What was built.* New module `src/k_botnav.c` / `k_botnav.h`. The only other
 engine change is one behavior-neutral call to `K_BotNavReset()` in
@@ -843,7 +853,7 @@ engine change is one behavior-neutral call to `K_BotNavReset()` in
 | 3D floors | `K_NavSurfaceAt`: a kart at height z drives on the highest solid surface it can reach (the sector floor, or the top of a solid 3D floor no more than a step above z). A bridge over a pit is road; only the pit floor is a pit. The ceiling is the sector ceiling or the bottom of the lowest solid 3D floor above. Each node stores the height of its surface. |
 | Solid scenery | Cells within (object radius + kart radius) of a solid, non-moving object are blocked. On MAP01 this blocked nothing; it is kept because other maps have solid scenery. |
 | Jumps over pits | Pits are blocked; gaps are crossed only by *jump edges*: from a pit-edge cell, straight across (8 directions, up to 16 cells) to the first non-pit cell, if no wall is in between, the landing is lower than the take-off, and the gap is shorter than a kart flies while falling that height at about 30 units/tic (`gravity` × `mapobjectscale`). |
-| Costs | 10 straight, 14 diagonal; +20 to enter a cell next to a wall; +80/+40/+20 for cells 0/1/2 cells from a pit edge; +40 per jump. No terrain costs (owner's scope). |
+| Costs | 10 straight, 14 diagonal; +20/+12/+6/+3 to enter a cell 0/1/2/3 cells from a wall or pit edge (was +20 next to a wall only, see step 5); +80/+40/+20 for cells 0/1/2 cells from a pit edge; +40 per jump. No terrain costs (owner's scope). |
 | Targets | Gates are "Starpost Activator" sectors (section 4 = 1), numbered by the starpost inside them (same lookup as the engine), plus finish-line sectors (section 4 = 10). Starposts without an activator fall back to the cell they stand in. All 75 stock race maps have activator sectors. |
 | Distance fields | One backwards Dijkstra per target (`K_NavDijkstra`). **One-way gates:** the search may enter another gate's cells but not leave that gate, except for the gate just before the target in lap order (the finish line for checkpoint 1, the last checkpoint for the finish). This gives the track direction: going backwards would mean crossing other gates. |
 | Target choice | `K_NavPlayerTarget`: the lowest-numbered checkpoint the game would accept (above `starpostnum`, below `starpostnum + numstarposts/2` on circuits) that has a route from the bot's cell, else the finish line once `starpostnum >= numstarposts - numstarposts/2`. The choice is kept until the bot's checkpoint or lap changes (`navchoice`). |
@@ -865,24 +875,29 @@ engine change is one behavior-neutral call to `K_BotNavReset()` in
 
 *What does not work yet, and why.* Each item was observed on MAP01.
 
-1. **Jumps are not taken.** Bots reach MAP01's ramp jump (take-off around
+1. **Jumps are not taken.** *Fixed, see step 2 below: the cause was a fence
+   the graph ignored.* Bots reach MAP01's ramp jump (take-off around
    (2464, −8096), landing around (2208, −8352)) and circle near the take-off.
    - *Why:* the steer point is the take-off cell itself, and the landing only
      becomes the target once the bot is inside that exact cell. So it
      arrives slow and pointing the wrong way, and never launches.
-   - *Proposed fix* (written, not applied when the work was paused): when a
+   - *Fix tried* (in the code since commit `f2e72334c`; the progress
+     tracker shows it does not work, see step 1 below): when a
      jump is in the chain and a straight jump from the bot's current position
      to the landing is valid (`K_NavTrace` with jump set, from `mo->z`), aim at
      the landing immediately.
-2. **Checkpoint 9 is unreachable for most of the map.** Its field reaches
+2. **Checkpoint 9 is unreachable for most of the map.** *Fixed (step 3:
+   the missing bridge).* Its field reaches
    5,817 of 56,789 cells; the others reach about 55,000.
    - *Effect:* after checkpoint 8, bots usually target the finish line
      directly (allowed by the lap rule).
    - *Why:* not investigated yet. Likely candidates: the activator is past the
      jump or on a 3D-floor layer the single-height grid misses, or the
      one-way gate rule seals it.
-3. **One height per cell.** Where a road passes under a bridge, only the level
-   reached first by the flood fill is mapped.
+3. **One height per cell.** *Fixed by layered cells (step 3).* **Blocked MAP01** (the straight after checkpoint
+   8 is a bridge over the checkpoint 5 road; see step 2 below). Where a
+   road passes under a bridge, only the level reached first by the flood
+   fill is mapped.
    - *Why:* nodes are 2D cells.
    - *Fix direction:* layered nodes (several per cell, keyed by surface).
 4. **Graph and physics disagree on slopes and offroad.** Terrain is ignored by
@@ -894,7 +909,7 @@ engine change is one behavior-neutral call to `K_BotNavReset()` in
 5. **Steering has no speed control.** Bots go flat out through tight sections
    and overshoot near edges. The steer point can also flicker when
    visibility along the chain changes.
-6. **Stuck detection is speed-based.** A bot rocking back and forth (speed 1
+6. **Stuck detection is speed-based.** *Fixed: progress tracking (step 1).* A bot rocking back and forth (speed 1
    to 11) never counts as stuck.
    - *Missing:* progress-based detection (no drop in route distance for a few
      seconds) with a local reaction, such as reversing, picking another chain
@@ -905,7 +920,9 @@ engine change is one behavior-neutral call to `K_BotNavReset()` in
    take-off are missing.
 8. **Assumption:** checkpoints are numbered in track order. True for the
    stock maps (the anti-skip rule depends on it), but not checked.
-9. **Only MAP01 was tested.**
+9. **Only MAP01 was tested.** This is now the intended scope of Phase 2b.
+   Items 7 and 8 do not block MAP01 as far as we know and can wait for
+   the other maps. Item 3 was on this list too, but it does block MAP01.
 
 *Approaches tried and replaced.* Kept here so they are not retried.
 
@@ -922,12 +939,162 @@ engine change is one behavior-neutral call to `K_BotNavReset()` in
 | 3D floors ignored | MAP01's bridge over water looked like a pit; bots got stuck at the cliff fence beside it | `K_NavSurfaceAt` |
 | Lifting off the throttle on any sharp turn | Slow karts rolled back down slopes | Lift off only above 25 units/tic |
 
-*Next steps:*
-1. Apply the jump fix (item 1).
-2. Investigate checkpoint 9 (item 2).
-3. Add progress-based stuck handling (item 6).
-4. Test more stock maps; MAP01 is a hard first map (bridge, jump, pits,
-   fences).
+*Next steps (MAP01 only):*
+1. **DONE, 2026-12-17.** **Track progress first** (item 6; owner priority, 2026-12-17). Progress
+   means the bot's route distance to its target going down. Two events:
+   - *Stall:* no drop for a few seconds. Report it and react locally
+     (reverse, pick another chain cell, or briefly penalize the cells the
+     bot is stuck in).
+   - *Setback:* the distance jumps up, for example after a fall and a
+     respawn at the last checkpoint. Report it.
+
+   Each event is printed (with `botdebug`) with the bot, its position, cell,
+   checkpoint and target. This is also the tool that measures the other
+   steps: a fix counts as working when the events at that spot go away over
+   several runs.
+
+   *As built* (`k_bot.c`, `K_BotTrackProgress`; distance from
+   `K_BotNavProgress` in `k_botnav.c`): stall after 3 s free to drive with
+   no new best distance; setback when the distance rises more than 300
+   above the best; falls reported when `k_respawn` starts, and the distance
+   lost to a fall is not reported again as a setback. A stall backs the bot
+   out for 1 s, then 1.5 s and 2 s on stalls in a row, turning toward the
+   route and then to alternating sides. Time spent respawning, spun out,
+   squished, under `pw_nocontrol` or already backing out is not counted.
+   The old speed-based check (1 s nearly stopped) still runs. Output:
+   `botdebug events` ([§8.1](#81-running-a-race-with-bots-developer-commands)).
+
+   *First result* (7 bots, 7 runs with different seeds): in every run all 7
+   bots pass checkpoint 8 (52 s to 67 s in), then nearly all stall at the
+   ramp jump (x 2400 to 2900, y −7600 to −8700) for the rest of the race.
+   No bot finished; in 2 of the 7 runs one bot completed one lap. In three
+   of the runs, 184 to 186 of about 188 stalls each were at the jump. Their
+   best distance to the finish line (12980) never improves. Backing out
+   does not help there. The jump fix described in item 1 is already in the
+   code (it went in with commit `f2e72334c`, untested), so it does not
+   work as it is; step 2 starts from there.
+2. **DONE, 2026-12-17.** Apply the jump fix (item 1). Check: no stalls at
+   the MAP01 ramp take-off.
+
+   *Cause found:* the "jump" was not a real one. The rail along the west
+   side of the ramp (lines 1217, 1265, 3479, 5271 at x = 2432: Effect 4
+   solid midtexture, texture 2395) separates the ramp from sector 129, a
+   death pit (section 1 = 7). In `PTR_NavLine`, a jump trace entering a pit
+   returned before the solid-midtexture check, so jump edges ignored every
+   fence on a pit edge. The graph sent bots west across the rail to
+   (2208, −8352); in the game the rail stops them. *Fix:* the midtexture
+   rule is now a helper (`K_NavMidtexBlocks`) and is also checked when a
+   jump crosses into a pit, at the take-off height.
+
+   *Result* (3 full races, 7 bots, 330 s, different seeds; the race ends
+   about 40 s after the first finisher): 13 of 21 bots finished (185 s to
+   201 s), against none before. No stalls remain at the ramp take-off. Not
+   checked yet: whether any real jump is still in the route.
+
+   *Still failing:* most bots that do not finish get stuck right after
+   checkpoint 8, at x 3000 to 4000, y −8500 to −7500. That area is sloped
+   grass (sectors 1059 to 1075, floors 700 to 900, no offroad special), and
+   most of its sectors are Starpost Activators (special 4096, section 4 =
+   1), so it is a large checkpoint gate. The route distance there jumps by
+   about 500 while the bot barely moves (for example 12872 → 13368 at
+   (3705, −8003)), which points at the distance field around the gate (the
+   one-way gate rule) rather than at driving physics. This is likely the
+   same problem as checkpoint 9 (item 2), so step 3 comes next.
+
+   *Cause found (2026-12-17):* one height per cell (item 3). After
+   checkpoint 8 the course runs north along a straight that is a solid 3D
+   floor (top at 700, 32 thick) over the checkpoint 5 road at floor 100,
+   from y −7500 to −4300, with a death pit (sector 910) under its south end.
+   The flood from the starts reaches the lower road first, so the bridge
+   cells were never added and the graph has no way forward from checkpoint
+   8: its distance to the finish is 13590, the long way round a full lap.
+   Bots that finish do it by luck: on the bridge, they are matched to the
+   lower road's cells, whose routes also lead north. This also explains
+   checkpoint 9 (item 2): it is reachable only from the cells after the
+   bridge. Found with `botnavdump` and a rendered image of the grid
+   (§8.1). *Fixed by layered cells, see step 3.*
+
+   *Also changed:* jump edges may now land up to `MAXSTEPMOVE` above the
+   take-off (an airborne kart steps up like a grounded one, `P_TryMove`),
+   so small gaps on level road can be jumped. Before, a landing had to be
+   lower than the take-off. MAP01 went from 248 to 388 jumps and about
+   2,000 more cells; checkpoint 9 is still reachable from only 5,817 cells
+   because of the bridge.
+3. **DONE, 2026-12-17.** Investigate checkpoint 9 (item 2). Check: bots
+   pass checkpoint 9 before the finish line.
+
+   *Cause:* the missing bridge (item 3, see step 2). *Fix: layered cells.*
+   A grid cell now holds one node per drivable surface, linked through
+   `navnode_t.nextlayer`; `navindex` points at the first. Each node stores
+   the node its move in each of the 8 directions reaches (`nbr[d]`,
+   replacing the `out` bits), so a move from the bridge lands on the bridge
+   and a move from the road under it stays on the road. Heights within
+   `MAXSTEPMOVE` are the same surface (`K_NavFindLayer`). A bot is matched
+   to the highest surface not above it plus a step (`K_NavLayerUnder`), and
+   the off-grid fallback compares 3D distance. *Gates by surface:* a node
+   belongs to a sector's gate only when it is on that sector's floor, or to
+   the gate of the control sector of the solid 3D floor it is on
+   (`K_NavGateSector`). The engine's Starpost Activator triggers anywhere
+   in the sector, so a kart on the bridge does touch checkpoint 5's gate,
+   but that is harmless (checkpoint 5 is already passed) and, for routing,
+   counting it would let the one-way gate rule seal the bridge.
+
+   *Result:* MAP01 has 60,614 nodes (was 58,772) and 509 jumps; the build
+   takes about 386 ms. Checkpoint 9 is reachable from 59,337 nodes (was
+   5,817); from checkpoint 8 the route to the finish costs about 1,600
+   (was 13,590, a whole lap). In 6 full races of 7 bots, every bot passes
+   checkpoint 9 every lap.
+4. **DROPPED, 2026-12-17 (owner):** pits are no longer a problem, so this
+   step is not needed for Phase 2b. In the 6 races after the layered cells, no bot fell into a pit
+   and stalls dropped from over 100 to 7 to 11 per race. The slope losses
+   were most likely the route sending bots the wrong way around the gate
+   area. Original step: get bots off the grass slopes beside pits (item 4)
+   and reduce overshooting near edges (item 5). **Required** (owner,
+   2026-12-17): the
+   bots have no decision that makes them leave a slope, so once on one they
+   are truly stuck, crawling along fences or sliding into the pit and
+   starting over from the same place. Do only what MAP01 needs; full speed
+   control is Phase 2c. Check: no repeated stalls or setbacks on MAP01's
+   slopes.
+5. Confirm, over several runs with 7 bots, that bots finish 3 laps on MAP01.
+
+   *Result so far (2026-12-17):* 6 full races with 7 bots and different
+   seeds: **41 of 42 bots finished 3 laps**, between 177 s and 202 s. The
+   one that did not was on its last lap when time ran out after the first
+   finisher: its checkpoint 5 to 6 section took 60 s (normally 3 to 8 s)
+   without a stall, so it was slowed, not stuck. Slow sections seen
+   (more than 15 s): checkpoint 1 to 2 (22 to 23 s, normally about 8 s)
+   and checkpoint 5 to 6 (16 to 60 s). Causes not investigated yet
+   (candidates: item hits, crawling along a wall). No falls in any of the
+   6 races. **Confirmed by the owner's own test (2026-12-17).**
+
+   *Owner's test (2026-12-17):* acceptable, but on the bridge every bot
+   drives into the right wall. *Cause:* routes head for the nearest cell of
+   the next gate (checkpoint 9's gate reaches furthest south on its east
+   side), so on the bridge the shortest line drifts right, and only the
+   cell against a wall cost extra (+20). The route ran one cell (64 units)
+   from the right edge, and karts scraped along it. *Fix:* the wall cost
+   now fades over 4 cells (+20, +12, +6, +3 by distance from the nearest
+   wall or pit edge, `walldist`, computed like the pit margins by
+   `K_NavMargins`). The route along the bridge now keeps 6 cells from the
+   right edge. *Measured* with a Lua probe (smallest gap between a bot's
+   side and the bridge's right edge, per pass, 2 races each): old cost 1 to
+   13 units on almost every pass; new cost 190 to 370 units, with two
+   outliers (10 and 144, likely bumps). All 14 bots finished, and the
+   races ended about 15 s earlier (173 s against 185 to 202 s). This is a
+   clearance rule, not a racing line; the line through curves is Phase 2c.
+
+*After Phase 2b:* try other stock maps and record how bots behave there
+(MAP01 is a hard first map: bridge, jump, pits, fences). Whether fixing other
+maps is a separate phase or part of Phase 2c is the owner's call. Not
+started.
+
+*Known leftovers on MAP01* (not blocking, not investigated): sections that
+occasionally run slow without a stall (checkpoint 1 to 2, about 22 s against
+8 s; checkpoint 5 to 6, up to 60 s against 3 to 8 s); items 4 (slopes and
+offroad), 5 (no speed control), 7 (moving geometry, springs, boost panels)
+and 8 (checkpoint order assumed) above. Replay sync was not re-checked after
+the Phase 2b changes; the AI stays read-only toward the world.
 
 Build cost on MAP01: about 330 ms at the first bot tic (56,789 cells, 292
 jumps, 10 targets). That is acceptable during the countdown, but large maps
@@ -948,7 +1115,8 @@ should be measured.
 - **Done when:** the full flow works from Multiplayer → Offline and back. Records,
   unlocks and stats behave as described in [§6.3](#63-records-unlocks-and-stats).
 
-**Phase 2c: optimal line and noisy following.**
+**Phase 2c: optimal line and noisy following.** Not started; the owner
+decided on 2026-12-17 not to begin it yet.
 - Implement 5.2.7 steps 3 and 4: the per-map optimal line, its speed profile,
   and per-bot lines with widened curves, followed with pure pursuit.
 - Per-bot widening and the challenger/cohort rules follow §5.6.
@@ -965,6 +1133,94 @@ Battle bots, removal of the legacy `b_bot.c`.
 ---
 
 ## 8. Testing and verification
+
+### 8.1 Running a race with bots (developer commands)
+
+Bots are not in the menus yet (that is Phase 4). Until then, they are added
+with console commands. Open the console with the console key (`` ` ``, the
+key under Esc, by default).
+
+**Quick start** (from the title screen):
+
+```
+offlinebots 7
+botdebug events
+offlinerace MAP01
+```
+
+This starts a Race on MAP01 with you and 7 bots, and prints race events for
+each bot to the console.
+
+| Command | What it does |
+|---|---|
+| `offlinebots <0-15>` | How many bots fill the grid. Default 0 (no bots, Offline plays exactly as before). **Not saved**: set it again every time the game starts. Capped at 15 minus your extra splitscreen players. Read when a map starts, so a change during a race takes effect at the next map. Bots only join the Race gametype; with Battle the count is ignored. |
+| `offlinerace <map>` | **Temporary.** Starts an offline Race on `<map>` (a map code such as `MAP01`, or a map name). Only works from the title screen; if a game is running, use `exitgame` first. Refuses maps that are not race maps. It is the same as Multiplayer → Offline → Race → Start, which also works for starting a race with bots. |
+| `botdebug off` / `events` / `on` | `events` prints a line each time a bot passes a checkpoint, completes a lap, finishes, stalls, has a setback or falls (see below). `on` prints the events plus one navigation line per bot every second; with many bots that is hard to read, so use `offlinebots 1` when following one bot. |
+| `view <slot or name>` | Existing engine command: moves your camera to another player. Bots fill player slots from the top, so the first bot is slot `15`, the next `14`, and so on (slot numbers start at 0). A bot can also be picked by the start of its name, which is its character's name. `view` with your own slot number (`0` when playing alone) returns the camera to you. |
+| `botnavdump [file]` | Writes the current map's navigation grid to a text file in the game's home folder (default `botnav.txt`): every cell with its height, gate and distance to each target, plus the jumps. The format is described above `K_BotNavDump` in `k_botnav.c`. Used to draw the grid as an image when a route looks wrong. |
+| `map MAP01` | Restarts the race, or changes map, keeping the bots and applying a new `offlinebots` value. |
+| `exitgame` | Leaves the race and goes back to the title screen. |
+
+**Reading `botdebug events` output.** Every event line starts the same way:
+
+```
+botev  53.4s bot 15 (Tails) @3448,-8367 sp=8 lap=0: checkpoint 8
+```
+
+That is: race time since the start signal, player slot, name, position, last
+checkpoint passed, laps completed, then the event:
+
+| Event | Meaning |
+|---|---|
+| `checkpoint N (+T s)` | Passed checkpoint N, T seconds after the previous checkpoint or lap. Unusually long sections show where a bot was slowed even without stalling. |
+| `lap N done (+T s)` | Crossed the finish line, N laps completed |
+| `finish (+T s), stalls=… setbacks=… falls=…` | Finished the race, with that race's counts |
+| `stall #N in a row, target=… node=… best=… now=… speed=…` | 3 s free to drive without getting closer to its target along the route. `best` is the closest it got, `now` where it is (route cost, see `dist` below). The bot then backs out; `#N` counts stalls with no progress in between. |
+| `setback, target=… dist A -> B` | Its route distance jumped from A up to B (more than 300) without a fall, for example knocked back or driving the wrong way |
+| `fall (respawn)` | Fell into a pit; Lakitu carries it back to the last checkpoint. The position is where it fell. |
+
+To see where bots lose time, list the stalls and falls
+(`grep -E 'botev.*(stall|fall)' run.log`) and look for positions that
+repeat.
+
+**Reading `botdebug on` output.** Besides the events, one line per bot per
+second, for example:
+
+```
+bot 15 @2464,-8096 sp=7 lap=0 node=40213 target=8 dist=1520 chain=10 jump=-1 -> steer 2390,-8200
+```
+
+| Field | Meaning |
+|---|---|
+| `bot 15` | Player slot of the bot |
+| `@x,y` | Position in map units |
+| `sp` | Last checkpoint (starpost) passed |
+| `lap` | Laps completed |
+| `node` | Grid cell the bot is in; `-1` means off the grid |
+| `target` | Checkpoint number it is heading to (`0` is the finish line); `-1` means none |
+| `dist` | Route cost from its cell to the target (10 per straight cell); `4294967295` means no route |
+| `chain` | Number of route cells looked ahead |
+| `jump` | Position in that chain where a jump starts; `-1` means no jump ahead |
+| `-> steer x,y` | The point the bot is steering at. `none` means it has no route and wanders (Phase 2 behavior). |
+
+Up to three more lines starting with `jump` list the next jumps (take-off →
+landing) on the rest of its route.
+
+**From the command line** (tested). This runs a 4-minute race with no
+window or sound and quits, saving the console output:
+
+```
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy lsdl2srb2kart -nosound -nomusic \
+  +botdebug events +offlinebots 7 +offlinerace MAP01 +wait 8400 +quit > run.log 2>&1
+```
+
+`wait` counts tics (35 per second). Once the first racer finishes, the
+others get a time limit (about 40 s), then the next map starts; the log
+then continues with that race, and its times restart from 0. Look at the
+first race only. The game seeds its random numbers from
+the clock, to the second, when it starts, so **two runs started in the same
+second play out identically**. Start parallel runs at least 2 seconds apart.
+Running with a scratch `HOME` keeps your own config and records untouched.
 
 **Online unchanged (every phase).**
 - `git diff` must show no changes to packet structs, `PACKETVERSION`, `XD_*`
@@ -1053,10 +1309,18 @@ the decision log.
 | 2026-12-16 | **Owner:** widening is set by curve radius: challengers 1.2× the optimal radius, non-challengers 2.0× (provisional) | Owner's decision; §5.6, applied in §5.2.7 step 4. Two tiers for now. |
 | 2026-12-16 | **Owner:** one default difficulty for now | Owner's decision; §5.5 stays a proposal |
 | 2026-12-16 | **Owner:** Phase 2b scope is routing between the course's sectors, avoiding walls and death pits, with no terrain modifiers; done when bots finish 3 laps | Owner's decision |
+| 2026-12-17 | **Owner:** progress tracking (stalls and setbacks) is the first Phase 2b step and is used to judge the other fixes. Getting bots off grass slopes beside pits (and limiting overshoot) is required for Phase 2b. | Owner's decision: bots have no decision that makes them leave a slope, so they stay stuck there |
+| 2026-12-17 | **Owner:** Phase 2b targets MAP01 only; done when bots finish 3 laps on MAP01. Other maps are tried afterwards. | Owner's decision: get one course fully working before generalizing |
 | 2026-12-16 | Phase 2b uses a uniform grid, not BSP subsectors | Vanilla subsectors lack the edges along BSP splits (minisegs), so their adjacency is incomplete. A grid flood from the starts is simple and naturally ignores the void. |
 | 2026-12-16 | Track direction comes from one-way checkpoint gates; targets are the lowest allowed checkpoint number with a route | Plain distance fields and "closest target" sent bots backwards or after shortcuts (§7, Phase 2b) |
 | 2026-12-16 | Death pits are blocked; gaps are crossed only by jump edges limited by landing height and fall-time reach | Treating pits as passable produced impossible routes |
 | 2026-12-16 | 3D floors: one drivable surface per point (the highest reachable solid surface), one height per cell | Needed for bridges such as MAP01's. Layered cells are left for later. |
+| 2026-12-17 | Layered grid cells: one node per drivable surface, with explicit neighbours | MAP01's straight after checkpoint 8 is a bridge over an earlier road; with one height per cell the bridge was missing and checkpoint 9 was unreachable |
+| 2026-12-17 | For routing, a node belongs to a gate only when on that sector's floor or on a 3D floor whose control sector is the gate | The engine triggers Starpost Activators anywhere in the sector, but counting a bridge as the gate under it lets the one-way rule seal the bridge. The extra activation is harmless in the game (that checkpoint is already passed). |
+| 2026-12-17 | **Owner:** Phase 2b is complete on MAP01; step 4 (slopes beside pits) is dropped because pits are no longer a problem | Owner's test confirmed bots finish; no falls in 6 headless races |
+| 2026-12-17 | **Owner:** Phase 2c is not started yet | Owner's decision |
+| 2026-12-17 | Wall cost fades over 4 cells (+20/+12/+6/+3) | With only the cell against a wall penalized, routes ran one cell from walls and bots scraped along MAP01's bridge |
+| 2026-12-17 | Jump edges may land up to `MAXSTEPMOVE` above the take-off | Airborne karts step up like grounded ones (`P_TryMove`); small gaps on level road were missing |
 | 2026-12-16 | Per-bot AI state is kept in `k_bot.c`, not `player_t` | It is not simulation state. Keeping it out of `player_t` avoids touching netsave, demos and `G_PlayerReborn`. |
 
 ---
@@ -1076,3 +1340,11 @@ Add an entry per working session: date, who, what changed, what's next.
 | 2026-12-16 | 2b | Recorded the owner's bot-field rules (at least three challengers, graded curve widening, no weaving) as §5.6, and changed §5.2.7 step 4 from lateral noise to per-bot widened lines. No code changed. |
 | 2026-12-16 | 2b | Recorded: all bots are challengers when there are fewer than three; radius multipliers 1.2 / 2.0; one default difficulty; challenger choice leaning random per session (explained what a session is). No code changed. |
 | 2026-12-16 | 2b | Built the pathfinder (`k_botnav.c`): grid flood, walls, steps, fences, 3D floors, blocked pits with jump edges, one-way gates, lap-rule targets. On MAP01 bots reach checkpoint 8 of 9 but no full lap yet. Paused by the owner; status, failures with causes, and approaches already tried are in §7, Phase 2b. |
+| 2026-12-17 | 2b | Owner narrowed Phase 2b to MAP01. Documented the developer commands for running a race with bots (`offlinebots`, `offlinerace`, `botdebug`, `view`) in §8.1. No code changed. |
+| 2026-12-17 | 2b | Reordered the MAP01 next steps: progress tracking first, used to check the jump and checkpoint 9 fixes; slope/pit/overshoot work kept as a required step (owner). No code changed. |
+| 2026-12-17 | 2b | Step 1 done: progress tracking (stalls, setbacks, falls, checkpoints, laps, finish) with `botdebug events`, and stall reaction (backing out). Verified the command-line start. First result: all 7 bots stall at MAP01's ramp jump after checkpoint 8; the jump fix already in the code does not work. Next: step 2 (jump). |
+| 2026-12-17 | 2b | Step 2 done: jump traces ignored solid-midtexture fences on pit edges, so the route crossed the rail beside MAP01's ramp. Fixed in `PTR_NavLine` (`K_NavMidtexBlocks`). 13 of 21 bots now finish (none before). Also: progress tracking skipped outside `GS_LEVEL` (stall burst at race end). Remaining blocker: the checkpoint gate after checkpoint 8; next: step 3. |
+| 2026-12-17 | 2b | Found why bots get stuck after checkpoint 8 and why checkpoint 9 is unreachable: the straight after checkpoint 8 is a 3D-floor bridge over the checkpoint 5 road, and the grid keeps one height per cell (item 3), so the bridge is missing. Added `botnavdump`. Jumps may now land up to a step higher than the take-off. Next: layered cells. |
+| 2026-12-17 | 2b | Layered grid cells (one node per surface) and gates by surface: the bridge after checkpoint 8 is in the graph, checkpoint 9 is reachable. Steps 2 and 3 done. 41 of 42 bots finished 3 laps over 6 races of 7 bots; no falls. Checkpoint events now show section times. Step 4 not observed since; waiting for the owner's test and decision on step 4. |
+| 2026-12-17 | 2b | Owner test: bots hit the bridge's right wall. Cause: route one cell from the wall (only the wall cell was penalized). Wall cost now fades over 4 cells; gap to the wall went from 1-13 to 190-370 units, 14 of 14 bots finished, races about 15 s faster. |
+| 2026-12-17 | 2b | **Phase 2b done (MAP01).** Owner confirmed in their own test that bots finish; step 4 dropped. Phase 2c not started (owner). Next: owner's call (other maps, Phase 2c, or Phase 3). |
