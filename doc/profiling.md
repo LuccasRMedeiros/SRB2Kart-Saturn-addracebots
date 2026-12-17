@@ -1,40 +1,16 @@
-# Building, benchmarking and profiling SRB2Kart Saturn
+# Benchmarking and profiling SRB2Kart Saturn
 
 Reference notes from the first profiling pass (December 2026, Linux, branch
-`Saturn`). It covers how to build the game, how to get repeatable performance
-numbers, how to profile with `perf`, and what the first profile found.
-
-The README's build section only links to the SRB2 wiki. Use this file instead.
+`Saturn`). It covers how to get repeatable performance numbers, how to profile
+with `perf`, and what the first profile found.
 
 ---
 
-## 1. Building on Linux
+## 1. Build notes for profiling
 
-### Which build system
-
-- **GNU Make in `src/` is the real build.** Every GitLab CI job
-  (`.gitlab-ci.yml`) uses it. The top-level `Makefile` just forwards to `src/`.
-- `CMakeLists.txt` exists but CI doesn't use it, and it's updated less often.
-- `.circleci`, `.travis.yml` and `appveyor.yml` are leftovers from upstream
-  SRB2 and are not maintained.
-
-### Dependencies (Debian 13 "trixie")
-
-```sh
-sudo apt install pkgconf build-essential libsdl2-dev libsdl2-mixer-dev \
-    libpng-dev zlib1g-dev libcurl4-openssl-dev libgme-dev libopenmpt-dev \
-    libbacktrace-dev
-```
-
-The README's dependency list is out of date:
-
-- `pkg-config` (`pkgconf`) is required. The Makefile uses it to find every
-  library, and fails in confusing ways without it.
-- libcurl, libpng and zlib are needed but not listed.
-- libupnp is listed but not used.
-- On Linux, `libbacktrace` comes from the system (`libbacktrace-dev`). The copy
-  in `libs/libbacktrace` is only used for 64-bit Windows builds
-  (`src/sdl/Makefile.cfg`). Use `NOLIBBACKTRACE=1` to build without it.
+To install the dependencies and build the game, follow
+[BUILDING.md](../docs/BUILDING.md). The notes below only add what is useful
+when profiling or troubleshooting.
 
 **If apt says "unmet dependencies" for the `-dev` packages,** your system
 probably has runtime libraries from Debian testing or sid (the `-dev` packages
@@ -42,21 +18,10 @@ need the exact same version). `apt list --installed | grep 'local\]'` lists
 packages that no configured repository provides. Fix the apt sources and
 downgrade those packages, or build in a container (below).
 
-### Build commands
+### Symbols and options
 
-```sh
-make -C src LINUX64=1 -j$(nproc)              # release: -O3 -g
-make -C src LINUX64=1 DEBUGMODE=1 -j$(nproc)  # -O0 plus RANGECHECK/PARANOIA checks
-make -C src LINUX64=1 clean                   # needed after changing flags or libraries
-```
-
-| Output | Path |
-|---|---|
-| Release binary | `bin/Linux64/Release/lsdl2srb2kart` |
-| Debug symbols | `bin/Linux64/Release/lsdl2srb2kart.debug` (split out with objcopy; the binary points to it, so gdb, perf and valgrind find it automatically) |
-| Debug build | `bin/Linux64/Debug/` |
-
-A clean release build takes about 25 s on 8 threads and produces no warnings.
+Debug symbols are split out with objcopy into `lsdl2srb2kart.debug`. The binary
+points to that file, so gdb, perf and valgrind find it automatically.
 
 Useful `make` options (see the comment block at the top of `src/Makefile`):
 
@@ -75,10 +40,11 @@ set), which is why the perf commands below record DWARF call stacks.
 ### Building in a container (alternative)
 
 If host packages can't be installed, build in a `debian:trixie` image with the
-packages above. Mount the repo, run as your own user so the output files belong
-to you, and add `git config --global --add safe.directory /src` so
-`comptime.sh` can read the commit. The resulting binary runs on a host with the
-same or newer library versions.
+packages from BUILDING.md, plus `git`. Mount the repo, run as your own user so
+the output files belong to you, and add
+`git config --global --add safe.directory /src` so `comptime.sh` can read the
+commit. The resulting binary runs on a host with the same or newer library
+versions.
 
 ## 2. Game data
 
@@ -160,8 +126,8 @@ tools/bench.sh --help
   lookups (`R_CheckTextureNumForName` / `strncasecmp`) and some `memset` time
   in the profile come from. Ignore them when judging gameplay performance.
 - **Time Attack has only one racer.** There are no bots and few objects, so
-  game logic looks cheaper than in a real race. Record a race with bots to
-  profile game logic under a realistic load.
+  game logic looks cheaper than in a real race. Record a race with several
+  players to profile game logic under a realistic load.
 
 ### Timedemo timer fix (made during this investigation)
 
@@ -316,7 +282,7 @@ cache. It hasn't been verified.
 
 ## 6. Suggested next steps
 
-- Record a replay of a race with bots on a heavier map, and rerun the
+- Record a replay of a race with several players on a heavier map, and rerun the
   logic-only profile under that load.
 - Compare the Software renderer (`renderer.txt` in `~/.srb2kart`), which has a
   completely different profile.
