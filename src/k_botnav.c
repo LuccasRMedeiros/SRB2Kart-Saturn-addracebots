@@ -15,7 +15,8 @@
 /// starts, a flood fill keeps the cells a kart can drive to. A move between
 /// neighbouring cells is blocked by one-sided or impassable lines, by a step
 /// up taller than the kart can climb, by too little headroom, or by a death
-/// pit. Other terrain (offroad etc.) is ignored on purpose for now.
+/// pit. Offroad cells cost more to enter, so routes stay on the road where
+/// they can; other terrain is ignored for now.
 ///
 /// Gaps over death pits are crossed only by explicit *jump edges*: from a
 /// cell at a pit's edge, straight across the pit to the first solid cell, and
@@ -54,14 +55,26 @@
 #include <math.h> // sqrt, for jump reach (build time only, AI-side)
 #include "k_botnav.h"
 #include "k_bot.h" // cv_botdebug
+#include "k_botline.h"
 
 #define NAV_INF       UINT32_MAX
 #define NAV_LOOKAHEAD 10 // cells followed downhill when picking a steer point
 #define NAV_SEARCH    3  // ring radius searched when the bot is off the grid
 #define NAV_MAXJUMP   16 // longest jump scanned across a pit, in cells
+// Launch speeds assumed for jumps, in units/tic (scaled by mapobjectscale):
+// about 70% of a middle-stats kart's top speed, and about 80% of it with a
+// sneaker's +50% (K_GetSneakerBoostSpeed at normal game speed).
+#define NAV_JUMPSPEED      30
+#define NAV_BOOSTJUMPSPEED 52
+#define NAV_BOOSTBACK      8    // cells before a take-off searched for a boost panel
+#define NAV_CLIMBSAFETY    0.9  // share of a ramp arc's height a landing may use
+#define NAV_MAXARC         64   // longest spring or kicker flight scanned, in cells
+#define NAV_KICKRISE       8    // rise over the last cell that makes a kicker (units)
 
 #define NAVF_WALL    1 // a move out of this cell is blocked (wall, ledge or pit)
 #define NAVF_PITEDGE 2 // a move out of this cell would enter a death pit
+#define NAVF_OFFROAD 4 // the surface is offroad (section 1 = 2, 3, 4)
+#define NAVF_LAUNCHRISK 8 // a fast kart leaving this crest comes down in a pit
 
 #define COST_STRAIGHT 10
 #define COST_DIAGONAL 14
@@ -74,6 +87,11 @@ static const UINT32 costwall[WALL_MARGIN] = { 20, 12, 6, 3 };
 #define COST_JUMP     40 // extra cost of a jump edge
 #define PIT_MARGIN    3  // cells of extra margin kept from pit edges
 static const UINT32 costpit[PIT_MARGIN] = { 80, 40, 20 }; // by distance from the edge
+// Extra cost to enter an offroad cell (Phase 2c, owner 2026-12-17: offroad is
+// the edge of the track). Routes still cross offroad where there is no other
+// way, but don't take it as a shortcut.
+#define COST_OFFROAD  80
+#define COST_LAUNCHRISK 200 // extra cost to enter a NAVF_LAUNCHRISK crest
 
 // A node is one drivable surface in one grid cell. A cell can hold several
 // (a bridge and the road under it), linked through 'nextlayer'.
@@ -153,6 +171,7 @@ static fixed_t K_NavSurfaceAt(sector_t *sec, fixed_t x, fixed_t y, fixed_t refz,
 	fixed_t best = P_GetZAt(sec->f_slope, x, y, sec->floorheight);
 	fixed_t lowestabove = INT32_MAX;
 	boolean bestpit = K_NavIsPit(sec);
+	boolean blocked = false;
 	ffloor_t *rover;
 
 	if (best > refz + maxstep)
@@ -170,6 +189,18 @@ static fixed_t K_NavSurfaceAt(sector_t *sec, fixed_t x, fixed_t y, fixed_t refz,
 
 		top = P_GetFFloorTopZAt(rover, x, y);
 
+		// A solid block the kart's body runs into and can't step onto is a
+		// wall, whatever lies below it (MAP48's divider, 0 to 32 high over
+		// a pit: from height 8 the floor below looked like a pit to jump).
+		if (top > refz + maxstep && P_GetFFloorBottomZAt(rover, x, y)
+			< refz + FixedMul(mobjinfo[MT_PLAYER].height, mapobjectscale))
+		{
+			blocked = true;
+			if (top < lowestabove)
+				lowestabove = top;
+			continue;
+		}
+
 		if (top <= refz + maxstep)
 		{
 			if (top > best)
@@ -182,11 +213,30 @@ static fixed_t K_NavSurfaceAt(sector_t *sec, fixed_t x, fixed_t y, fixed_t refz,
 			lowestabove = top;
 	}
 
-	if (best == INT32_MIN)
+	if (best == INT32_MIN || blocked)
 	{
 		if (pit)
 			*pit = false;
 		return lowestabove;
+	}
+
+	// A surface inside a non-solid 3D floor whose control sector is a death
+	// pit (MAP02's deadly water: special 7 on the water's control sector) is
+	// a pit too: a kart there is inside the hazard.
+	if (!bestpit)
+	{
+		for (rover = sec->ffloors; rover; rover = rover->next)
+		{
+			if (!(rover->flags & FF_EXISTS) || K_NavSolidFOF(rover)
+				|| !K_NavIsPit(rover->master->frontsector))
+				continue;
+
+			if (best < P_GetFFloorTopZAt(rover, x, y) && best >= P_GetFFloorBottomZAt(rover, x, y) - FRACUNIT)
+			{
+				bestpit = true;
+				break;
+			}
+		}
 	}
 
 	if (pit)
@@ -209,7 +259,12 @@ static fixed_t K_NavCeilingAbove(sector_t *sec, fixed_t x, fixed_t y, fixed_t z)
 			continue;
 
 		bottom = P_GetFFloorBottomZAt(rover, x, y);
-		if (bottom > z && bottom < ceil)
+		// A 3D floor whose bottom is right at z is solid from z up: no room
+		// at all (MAP02's scenery sector 92 is filled by one, floor to
+		// ceiling, and was taken for a plateau the routes ran across).
+		// Unless its top is at z too: that is the floor being driven on, a
+		// 3D floor with no thickness (MAP48's road).
+		if (bottom >= z && P_GetFFloorTopZAt(rover, x, y) > z && bottom < ceil)
 			ceil = bottom;
 	}
 
@@ -309,6 +364,13 @@ static boolean PTR_NavLine(intercept_t *in)
 	else if (GETSECSPECIAL(to->special, 1) == 12 || GETSECSPECIAL(from->special, 1) == 12)
 		maxstep = 0;
 
+	// Keep a margin below the step limit: heights are taken at cell
+	// centres, and on a slope the kart reaches an edge lower than the
+	// centre. MAP48's divider (32 high) was a step of exactly 24 from a ramp
+	// cell at height 8, so routes (and jumps, which step up the same way)
+	// hopped over it where karts arrive at road level and cannot.
+	maxstep -= maxstep/4;
+
 	fto = K_NavSurfaceAt(to, x, y, navtrace.curz, maxstep, &topit);
 
 	if (topit)
@@ -323,6 +385,14 @@ static boolean PTR_NavLine(intercept_t *in)
 		if (K_NavMidtexBlocks(ld,
 			min(K_NavCeilingAbove(from, x, y, navtrace.curz), K_NavCeilingAbove(to, x, y, navtrace.curz)),
 			navtrace.curz, maxstep))
+		{
+			navtrace.blocked = true;
+			return false;
+		}
+		// Room to fly through: a 3D floor overhead (MAP48's ramp down from
+		// the overpass, above a pit) is a wall to a kart flying lower.
+		if (min(K_NavCeilingAbove(from, x, y, navtrace.curz), K_NavCeilingAbove(to, x, y, navtrace.curz))
+			- navtrace.curz < navtrace.height)
 		{
 			navtrace.blocked = true;
 			return false;
@@ -440,8 +510,12 @@ static boolean K_NavCanMove(fixed_t x1, fixed_t y1, fixed_t z1, fixed_t x2, fixe
 // Grid
 // ---------------------------------------------------------------------------
 
-static inline fixed_t K_NavCellX(INT32 cx) { return navorgx + cx*navcell + navcell/2; }
-static inline fixed_t K_NavCellY(INT32 cy) { return navorgy + cy*navcell + navcell/2; }
+// Grid arithmetic in 64 bits: map coordinates are 16.16 fixed point, so a
+// distance of more than 32767 units from the grid's origin overflows 32
+// bits. MAP02 is 38080 units wide; its east end mapped to the wrong cells.
+static inline fixed_t K_NavCellX(INT32 cx) { return (fixed_t)(navorgx + (INT64)cx*navcell + navcell/2); }
+static inline fixed_t K_NavCellY(INT32 cy) { return (fixed_t)(navorgy + (INT64)cy*navcell + navcell/2); }
+static inline INT32 K_NavCellIndex(fixed_t v, fixed_t org) { return (INT32)(((INT64)v - org) / navcell); }
 
 static inline sector_t *K_NavCellSector(INT32 cx, INT32 cy)
 {
@@ -502,8 +576,8 @@ static INT32 K_NavNodeAt(fixed_t x, fixed_t y, fixed_t z)
 	if (x < navorgx || y < navorgy)
 		return -1;
 
-	cx = (x - navorgx) / navcell;
-	cy = (y - navorgy) / navcell;
+	cx = K_NavCellIndex(x, navorgx);
+	cy = K_NavCellIndex(y, navorgy);
 
 	if (cx >= navw || cy >= navh)
 		return -1;
@@ -550,34 +624,86 @@ static void K_NavAddJump(INT32 from, INT32 to, UINT32 cost)
 	numnavjumps++;
 }
 
-// How far a kart flies horizontally while falling `drop` map units, at a
-// typical racing speed. Conservative on purpose: about 70% of a mid-stat
-// kart's top speed (K_GetKartSpeed), launching flat (ramps would add air
-// time). Floating point is fine here: it only shapes AI-side data.
-static double K_NavJumpReach(fixed_t drop)
+// How far a kart flies horizontally before coming down `drop` map units
+// below where it left the ground (negative: above), launched at speed v
+// (units/tic) at an angle whose sine is sina (a ramp; 0 = flat). Gravity
+// pulls 'gravity' units/tic^2. A slope launch keeps the speed and tilts it
+// along the slope (P_SlopeLaunch). Returns 0 if the arc never gets that
+// high. Floating point is fine here: it only shapes AI-side data.
+static double K_NavJumpReach(fixed_t drop, double v, double sina)
 {
 	double g = FIXED_TO_FLOAT(FixedMul(gravity, mapobjectscale));
-	double v = FIXED_TO_FLOAT(FixedMul(30*FRACUNIT, mapobjectscale));
 	double h = FIXED_TO_FLOAT(drop);
+	double vz = v * sina, vh = v * sqrt(1.0 - sina * sina);
+	double disc = vz * vz + 2.0 * g * h;
 
-	if (h <= 0.0 || g <= 0.0)
+	if (g <= 0.0 || disc < 0.0)
 		return 0.0;
 
-	return v * sqrt(2.0 * h / g);
+	return vh * (vz + sqrt(disc)) / g;
+}
+
+// Is a boost panel (sneaker panel, section 4 = 6; speed pads, section 3 =
+// 5 or 6) under node n?
+static sector_t *K_NavSurfaceSector(INT32 n);
+static boolean K_NavIsBoost(INT32 n)
+{
+	sector_t *sec = K_NavSurfaceSector(n);
+	INT32 s3, s4;
+
+	if (!sec)
+		return false;
+	s3 = GETSECSPECIAL(sec->special, 3);
+	s4 = GETSECSPECIAL(sec->special, 4);
+	return (s4 == 6 || s3 == 5 || s3 == 6);
 }
 
 // From node u, direction d, where the neighbour is over a pit: look for the
 // first solid cell straight across and add a jump edge to it if the kart can
-// make it: no walls in between, and the gap short enough to clear at racing
-// speed (K_NavJumpReach). An airborne kart still steps up onto a floor up to
-// MAXSTEPMOVE above it (P_TryMove), so the landing may be up to a step above
-// the take-off; that is what lets karts fly over small gaps on level road.
+// make it: no walls in between, and the gap short enough to clear
+// (K_NavJumpReach). An airborne kart still steps up onto a floor up to
+// MAXSTEPMOVE above it (P_TryMove), so even a flat jump may land up to a
+// step above the take-off; that is what lets karts fly over small gaps on
+// level road.
+//
+// Ramp launches (Phase 2c, MAP02): if the floor rises toward the pit at the
+// take-off, the kart leaves the ground at that angle and may land higher
+// than it took off, up to the top of its arc. The launch speed is a
+// conservative racing speed, or a boosted one if a boost panel lies on the
+// approach (MAP02's ramp needs its sneaker panel, as it does for players).
 static void K_NavScanJump(INT32 u, INT32 d, INT32 *maxnodes)
 {
 	INT32 ucx = navnodes[u].cx, ucy = navnodes[u].cy, k;
 	fixed_t ux = K_NavCellX(ucx), uy = K_NavCellY(ucy);
 	fixed_t launchz = navnodes[u].z;
 	fixed_t maxstep = FixedMul(MAXSTEPMOVE, mapobjectscale);
+	double v = FIXED_TO_FLOAT(FixedMul(NAV_JUMPSPEED*FRACUNIT, mapobjectscale));
+	double sina = 0.0, g = FIXED_TO_FLOAT(FixedMul(gravity, mapobjectscale));
+	fixed_t climb = 0; // how far above the take-off the arc reaches
+	INT32 back = navnodes[u].nbr[(d + 4) & 7];
+
+	if (back >= 0 && navnodes[u].z > navnodes[back].z)
+	{
+		// The lip of the ramp: the rise over the last cell before the edge.
+		double run = FIXED_TO_FLOAT((d & 1) ? FixedMul(navcell, 92682) : navcell); // diagonal: x sqrt(2)
+		double rise = FIXED_TO_FLOAT(navnodes[u].z - navnodes[back].z);
+		INT32 n = u, i;
+		boolean boosted = false;
+
+		sina = rise / sqrt(rise * rise + run * run);
+		if (sina > 0.7071)
+			sina = 0.7071; // 45 degrees at most
+
+		for (i = 0; i <= NAV_BOOSTBACK && n >= 0 && !boosted; i++)
+		{
+			boosted = K_NavIsBoost(n);
+			n = navnodes[n].nbr[(d + 4) & 7];
+		}
+		if (boosted)
+			v = FIXED_TO_FLOAT(FixedMul(NAV_BOOSTJUMPSPEED*FRACUNIT, mapobjectscale));
+
+		climb = FLOAT_TO_FIXED((v * sina) * (v * sina) / (2.0 * g) * NAV_CLIMBSAFETY);
+	}
 
 	for (k = 2; k <= NAV_MAXJUMP; k++)
 	{
@@ -591,16 +717,18 @@ static void K_NavScanJump(INT32 u, INT32 d, INT32 *maxnodes)
 		boolean lpit;
 		double gap;
 
-		landz = K_NavSurfaceAt(lsec, lx, ly, launchz, maxstep, &lpit);
+		landz = K_NavSurfaceAt(lsec, lx, ly, launchz + climb, maxstep, &lpit);
 		if (lpit)
 			continue;
 
 		// Cell centres sit up to one cell away from the actual edges.
 		gap = FIXED_TO_FLOAT(P_AproxDistance(lx - ux, ly - uy)) - FIXED_TO_FLOAT(navcell);
-		if (gap > K_NavJumpReach(launchz - landz + maxstep))
+		if (gap > K_NavJumpReach(launchz - landz + maxstep, v, sina))
 			return;
 
-		if (!K_NavTrace(ux, uy, lx, ly, true, launchz, NULL, NULL))
+		// Traced as if flying at the top of the arc, so the landing may be
+		// that much higher than the take-off.
+		if (!K_NavTrace(ux, uy, lx, ly, true, launchz + climb, NULL, NULL))
 			return;
 
 		if (navindex[lcy*navw + lcx] == -2)
@@ -611,6 +739,154 @@ static void K_NavScanJump(INT32 u, INT32 d, INT32 *maxnodes)
 
 		K_NavAddJump(u, l, (UINT32)k * ((d & 1) ? COST_DIAGONAL : COST_STRAIGHT) + COST_JUMP);
 		return;
+	}
+}
+
+// Spring panel under node n (section 3 = 1, or 3 with capped speed): 0 if
+// none, else the panel type.
+static INT32 K_NavSpringType(INT32 n)
+{
+	sector_t *sec = K_NavSurfaceSector(n);
+	INT32 s3 = sec ? GETSECSPECIAL(sec->special, 3) : 0;
+	return (s3 == 1 || s3 == 3) ? s3 : 0;
+}
+
+// Spring panels (MAP48's gap, Crimson Core's bumpers): driving onto one
+// throws the kart up (K_DoPogoSpring: momz = sin(22.5 degrees) x thrust,
+// thrust = 1.5 x speed clamped to 48..72), and while sprung gravity is 2.5
+// times stronger (P_GetMobjGravity) and the kart keeps its speed (type 3
+// caps it at 28). From a panel node, follow that arc cell by cell in each
+// direction at a conservative speed, and add a jump edge to the cell where
+// the kart comes down, unless a wall stops it or it comes down in a pit.
+// Follow a flight from node u in direction d, cell by cell: launched with
+// vertical speed vz and horizontal speed vh (units/tic) under gravity g.
+// Returns the node where the kart comes down (added if new), -2 if it
+// comes down in a pit, or -1 if a wall stops it, it lands before cell
+// 'mink', or it is still flying after NAV_MAXARC cells. *kout gets the
+// number of cells flown.
+static INT32 K_NavArc(INT32 u, INT32 d, double vz, double vh, double g, INT32 mink, INT32 *maxnodes, INT32 *kout)
+{
+	double step = FIXED_TO_FLOAT(navcell) * ((d & 1) ? 1.4142136 : 1.0);
+	fixed_t maxstep = FixedMul(MAXSTEPMOVE, mapobjectscale);
+	fixed_t launchz = navnodes[u].z, pz = launchz;
+	INT32 pcx = navnodes[u].cx, pcy = navnodes[u].cy, k;
+
+	for (k = 1; k <= NAV_MAXARC; k++)
+	{
+		INT32 lcx = navnodes[u].cx + k*navdx[d], lcy = navnodes[u].cy + k*navdy[d], l;
+		double t = k * step / vh;
+		fixed_t kz = launchz + FLOAT_TO_FIXED(vz * t - g * t * t / 2.0), landz;
+		fixed_t lx, ly;
+		boolean pit = false, lpit;
+
+		if (lcx < 0 || lcy < 0 || lcx >= navw || lcy >= navh || navindex[lcy*navw + lcx] == -2)
+			return -1;
+
+		lx = K_NavCellX(lcx);
+		ly = K_NavCellY(lcy);
+
+		// Walls between the last cell and this one, at the flight height.
+		if (!K_NavTrace(K_NavCellX(pcx), K_NavCellY(pcy), lx, ly, true, max(pz, kz), &pit, NULL) && !pit)
+			return -1;
+
+		landz = K_NavSurfaceAt(K_NavCellSector(lcx, lcy), lx, ly, max(pz, kz), maxstep, &lpit);
+		if (landz > max(pz, kz) + maxstep)
+			return -1; // flies into a wall (a floor far above the kart)
+		pcx = lcx;
+		pcy = lcy;
+		pz = kz;
+
+		if (kz > landz + maxstep)
+			continue; // still in the air over this cell
+
+		*kout = k;
+		if (lpit)
+			return -2; // comes down in a pit
+		if (k < mink)
+			return -1; // a hop, not a jump
+
+		l = K_NavFindLayer(lcx, lcy, landz);
+		if (l < 0)
+			l = K_NavAddNode(lcx, lcy, landz, maxnodes);
+		return (l != u) ? l : -1;
+	}
+
+	return -1;
+}
+
+// Spring panels (MAP48's gap, Crimson Core's bumpers): driving onto one
+// throws the kart up (K_DoPogoSpring: momz = sin(22.5 degrees) x thrust,
+// thrust = 1.5 x speed clamped to 48..72), and while sprung gravity is 2.5
+// times stronger (P_GetMobjGravity) and the kart keeps its speed (type 3
+// caps it at 28). From a panel node, follow that arc in each direction at
+// a conservative speed, and add a jump edge where the kart comes down.
+static void K_NavScanSpring(INT32 u, INT32 type, INT32 *maxnodes)
+{
+	double v = FIXED_TO_FLOAT(FixedMul(NAV_JUMPSPEED*FRACUNIT, mapobjectscale));
+	double sc = FIXED_TO_FLOAT(mapobjectscale);
+	double g = FIXED_TO_FLOAT(FixedMul(gravity, mapobjectscale)) * 2.5;
+	double thrust = min(max(1.5 * v, 48.0 * sc), 72.0 * sc);
+	double vz = 0.3826834 * thrust; // sin(22.5 degrees)
+	double vh = (type == 3) ? min(v, 28.0 * sc) : v;
+	INT32 d, k, l;
+
+	for (d = 0; d < 8; d++)
+	{
+		l = K_NavArc(u, d, vz, vh, g, 2, maxnodes, &k);
+		if (l >= 0)
+			K_NavAddJump(u, l, (UINT32)k * ((d & 1) ? COST_DIAGONAL : COST_STRAIGHT) + COST_JUMP);
+	}
+}
+
+// Is a boost panel under node u or up to NAV_BOOSTBACK cells behind it,
+// coming from the direction opposite to d?
+static boolean K_NavBoostBehind(INT32 u, INT32 d)
+{
+	INT32 i, n = u;
+
+	for (i = 0; i <= NAV_BOOSTBACK && n >= 0; i++)
+	{
+		if (K_NavIsBoost(n))
+			return true;
+		n = navnodes[n].nbr[(d + 4) & 7];
+	}
+	return false;
+}
+
+// Kickers (MAP02: the sneaker bump before the water after checkpoint 5,
+// the bumps on the lanes after checkpoint 9): where the floor rises to a
+// crest, a fast kart leaves the ground with its speed tilted along the
+// slope (P_SlopeLaunch) and flies on. At the speed it would have there (a
+// boosted one after a boost panel), follow the flight: if it comes down on
+// ground, add a jump edge, so routes go straight over ("trust the
+// thrust"); if it comes down in a pit, entering the crest is a launch risk
+// and costs more, so routes avoid it.
+static void K_NavScanKicker(INT32 u, INT32 *maxnodes)
+{
+	double g = FIXED_TO_FLOAT(FixedMul(gravity, mapobjectscale));
+	fixed_t minrise = FixedMul(NAV_KICKRISE*FRACUNIT, mapobjectscale);
+	INT32 d, k, l;
+
+	for (d = 0; d < 8; d++)
+	{
+		INT32 back = navnodes[u].nbr[(d + 4) & 7], fwd = navnodes[u].nbr[d];
+		double run, rise, sina, v;
+
+		if (back < 0 || navnodes[u].z - navnodes[back].z < minrise)
+			continue;
+		if (fwd >= 0 && navnodes[fwd].z > navnodes[u].z)
+			continue; // still climbing: not the crest
+
+		run = FIXED_TO_FLOAT(navcell) * ((d & 1) ? 1.4142136 : 1.0);
+		rise = FIXED_TO_FLOAT(navnodes[u].z - navnodes[back].z);
+		sina = min(rise / sqrt(rise * rise + run * run), 0.7071);
+		v = FIXED_TO_FLOAT(FixedMul((K_NavBoostBehind(u, d) ? NAV_BOOSTJUMPSPEED : NAV_JUMPSPEED)*FRACUNIT, mapobjectscale));
+
+		l = K_NavArc(u, d, v * sina, v * sqrt(1.0 - sina * sina), g, 3, maxnodes, &k);
+		if (l >= 0)
+			K_NavAddJump(u, l, (UINT32)k * ((d & 1) ? COST_DIAGONAL : COST_STRAIGHT) + COST_JUMP);
+		else if (l == -2)
+			navnodes[u].flags |= NAVF_LAUNCHRISK;
 	}
 }
 
@@ -638,10 +914,10 @@ static void K_NavBlockSolidThings(void)
 			continue;
 
 		r = mo->radius + kr;
-		x1 = (mo->x - r - navorgx) / navcell;
-		x2 = (mo->x + r - navorgx) / navcell;
-		y1 = (mo->y - r - navorgy) / navcell;
-		y2 = (mo->y + r - navorgy) / navcell;
+		x1 = K_NavCellIndex(mo->x - r, navorgx);
+		x2 = K_NavCellIndex(mo->x + r, navorgx);
+		y1 = K_NavCellIndex(mo->y - r, navorgy);
+		y2 = K_NavCellIndex(mo->y + r, navorgy);
 
 		for (cy = max(0, y1); cy <= min(navh - 1, y2); cy++)
 		for (cx = max(0, x1); cx <= min(navw - 1, x2); cx++)
@@ -677,25 +953,49 @@ static void K_NavFlood(void)
 		if (x < navorgx || y < navorgy)
 			continue;
 
-		cx = (x - navorgx) / navcell;
-		cy = (y - navorgy) / navcell;
+		cx = K_NavCellIndex(x, navorgx);
+		cy = K_NavCellIndex(y, navorgy);
 		if (cx >= navw || cy >= navh || navindex[cy*navw + cx] == -2)
 			continue;
 
 		{
+			// Where the player appears, as P_MovePlayerToSpawn does it: the
+			// floor plus the start's height offset, or with the ambush flag
+			// the ceiling minus it. It then drops onto the first solid
+			// surface below. On MAP48 starts are on the ceiling and drop
+			// onto the road, a 3D floor over a death pit.
+			mapthing_t *mt = playerstarts[i];
 			sector_t *sec = R_PointInSubsector(x, y)->sector;
-			fixed_t z = P_GetZAt(sec->f_slope, x, y, sec->floorheight);
+			fixed_t offset = (mt->options >> ZSHIFT) << FRACBITS, spawnz, z;
+
+			if (!!(mt->options & MTF_AMBUSH) ^ !!(mt->options & MTF_OBJECTFLIP))
+				spawnz = P_GetZAt(sec->c_slope, x, y, sec->ceilingheight)
+					- FixedMul(mobjinfo[MT_PLAYER].height, mapobjectscale) - offset;
+			else
+				spawnz = P_GetZAt(sec->f_slope, x, y, sec->floorheight) + offset;
+
+			z = K_NavSurfaceAt(sec, x, y, spawnz, 0, NULL);
 			if (K_NavFindLayer(cx, cy, z) < 0)
 				K_NavAddNode(cx, cy, z, &maxnodes);
 		}
 	}
 
-	// The node array doubles as the BFS queue.
+	// The node array doubles as the BFS queue. Kicker flights need each
+	// node's neighbours, so they are scanned after the flood; their landings
+	// can open new ground, which is flooded in turn.
+	for (;;)
+	{
+		INT32 kicked = head;
+
 	while (head < numnavnodes)
 	{
 		INT32 u = head++;
 		INT32 ucx = navnodes[u].cx, ucy = navnodes[u].cy;
 		fixed_t ux = K_NavCellX(ucx), uy = K_NavCellY(ucy);
+		INT32 spring = K_NavSpringType(u);
+
+		if (spring)
+			K_NavScanSpring(u, spring, &maxnodes);
 
 		for (d = 0; d < 8; d++)
 		{
@@ -731,6 +1031,15 @@ static void K_NavFlood(void)
 				navnodes[u].nbr[d] = v;
 			}
 		}
+	}
+
+		// Kickers on the nodes flooded in this pass (all their neighbours
+		// are known by now).
+		for (i = kicked; i < head; i++)
+			K_NavScanKicker(i, &maxnodes);
+
+		if (head >= numnavnodes)
+			break;
 	}
 }
 
@@ -937,6 +1246,10 @@ static UINT32 K_NavEnterCost(INT32 node, INT32 dir)
 		cost += costwall[navnodes[node].walldist];
 	if (navnodes[node].pitdist < PIT_MARGIN)
 		cost += costpit[navnodes[node].pitdist];
+	if (navnodes[node].flags & NAVF_OFFROAD)
+		cost += COST_OFFROAD;
+	if (navnodes[node].flags & NAVF_LAUNCHRISK)
+		cost += COST_LAUNCHRISK;
 
 	return cost;
 }
@@ -1017,13 +1330,13 @@ static void K_NavDijkstra(UINT32 *dist, INT32 targetgate, INT32 prevgate)
 	}
 }
 
-// The sector whose gate special applies to node n: the cell's sector when
-// the node is on its floor, or the control sector of the solid 3D floor it
-// is on. A bridge over a checkpoint area is not part of that checkpoint's
+// The sector whose specials apply to node n (its gate, its offroad): the
+// cell's sector when the node is on its floor, or the control sector of the
+// solid 3D floor it is on, as K_CheckOffroadCollide reads 3D floors. A bridge over a checkpoint area is not part of that checkpoint's
 // gate for routing, even though the engine's Starpost Activator triggers
 // anywhere in the sector (harmless there: that checkpoint is already
 // passed). Otherwise the one-way gate rule would seal the bridge.
-static sector_t *K_NavGateSector(INT32 n)
+static sector_t *K_NavSurfaceSector(INT32 n)
 {
 	fixed_t x = K_NavCellX(navnodes[n].cx), y = K_NavCellY(navnodes[n].cy);
 	sector_t *sec = R_PointInSubsector(x, y)->sector;
@@ -1041,6 +1354,40 @@ static sector_t *K_NavGateSector(INT32 n)
 	return NULL;
 }
 
+// Gate of a non-solid 3D floor whose volume holds a kart standing on node n
+// (checkpoint number, 0 = finish line, -1 = none).
+static INT32 K_NavFOFGate(INT32 n)
+{
+	fixed_t x = K_NavCellX(navnodes[n].cx), y = K_NavCellY(navnodes[n].cy);
+	fixed_t z = navnodes[n].z, h = FixedMul(mobjinfo[MT_PLAYER].height, mapobjectscale);
+	sector_t *sec = R_PointInSubsector(x, y)->sector;
+	ffloor_t *rover;
+
+	for (rover = sec->ffloors; rover; rover = rover->next)
+	{
+		sector_t *ctrl = rover->master->frontsector;
+		INT32 s4 = GETSECSPECIAL(ctrl->special, 4);
+
+		if (!(rover->flags & FF_EXISTS) || K_NavSolidFOF(rover) || (s4 != 1 && s4 != 10))
+			continue;
+
+		// The kart, from z to z + its height, overlaps the volume.
+		if (z + h <= P_GetFFloorBottomZAt(rover, x, y) || z >= P_GetFFloorTopZAt(rover, x, y))
+			continue;
+
+		if (s4 == 10)
+			return 0;
+		else
+		{
+			INT32 num = K_NavSectorStarpost(ctrl);
+			if (num > 0)
+				return num;
+		}
+	}
+
+	return -1;
+}
+
 static void K_NavBuildFields(void)
 {
 	INT32 n, t;
@@ -1053,10 +1400,14 @@ static void K_NavBuildFields(void)
 	numnavtargets = 0;
 	for (n = 0; n < numnavnodes; n++)
 	{
-		sector_t *sec = K_NavGateSector(n);
+		sector_t *sec = K_NavSurfaceSector(n);
 		INT32 s4 = sec ? GETSECSPECIAL(sec->special, 4) : 0;
+		INT32 s1 = sec ? GETSECSPECIAL(sec->special, 1) : 0;
 
 		navgate[n] = -1;
+
+		if (s1 >= 2 && s1 <= 4)
+			navnodes[n].flags |= NAVF_OFFROAD;
 
 		if (s4 == 10)
 			navgate[n] = 0;
@@ -1066,6 +1417,12 @@ static void K_NavBuildFields(void)
 			if (num > 0)
 				navgate[n] = num;
 		}
+
+		// Gates made of non-solid 3D floors (MAP48): the engine runs the
+		// special of a 3D floor's control sector when a kart is inside it,
+		// so a kart driving through the volume touches that gate.
+		if (navgate[n] < 0)
+			navgate[n] = K_NavFOFGate(n);
 
 		if (navgate[n] >= 0)
 			K_NavAddTargetNum(navgate[n]);
@@ -1141,6 +1498,8 @@ void K_BotNavReset(void)
 	numnavjumps = maxnavjumps = 0;
 	navbuilt = navfailed = false;
 	memset(navchoice, 0xFF, sizeof navchoice); // target = -1: none chosen
+
+	K_BotLineReset(); // the racing line is built from this data
 }
 
 static void K_BotNavPrintSummary(void)
@@ -1264,6 +1623,42 @@ static INT32 K_NavPlayerTarget(player_t *player, INT32 node)
 	return lowest;
 }
 
+// One step downhill in a distance field from node n: the neighbour or jump
+// landing with the lowest distance below n's own. Returns -1 at a minimum
+// (the target itself). *isjump tells whether the step is a jump edge.
+static INT32 K_NavStep(INT32 n, const UINT32 *dist, boolean *isjump)
+{
+	INT32 d, j, best = -1;
+	UINT32 bestd = dist[n];
+
+	*isjump = false;
+
+	for (d = 0; d < 8; d++)
+	{
+		INT32 v = navnodes[n].nbr[d];
+
+		if (v >= 0 && dist[v] < bestd)
+		{
+			bestd = dist[v];
+			best = v;
+			*isjump = false;
+		}
+	}
+
+	for (j = jumpoutstart[n]; j < jumpoutstart[n + 1]; j++)
+	{
+		INT32 v = navjumps[jumpout[j]].to;
+		if (dist[v] < bestd)
+		{
+			bestd = dist[v];
+			best = v;
+			*isjump = true;
+		}
+	}
+
+	return best;
+}
+
 // Follow field t downhill from node n for up to NAV_LOOKAHEAD steps.
 // A step can be a jump edge; the chain stops right after one, and *jumped
 // tells at which index (or -1).
@@ -1276,32 +1671,8 @@ static INT32 K_NavChain(INT32 n, INT32 t, INT32 *chain, INT32 *jumped)
 
 	while (len < NAV_LOOKAHEAD)
 	{
-		INT32 d, j, best = -1;
-		UINT32 bestd = dist[n];
-		boolean bestjump = false;
-
-		for (d = 0; d < 8; d++)
-		{
-			INT32 v = navnodes[n].nbr[d];
-
-			if (v >= 0 && dist[v] < bestd)
-			{
-				bestd = dist[v];
-				best = v;
-				bestjump = false;
-			}
-		}
-
-		for (j = jumpoutstart[n]; j < jumpoutstart[n + 1]; j++)
-		{
-			INT32 v = navjumps[jumpout[j]].to;
-			if (dist[v] < bestd)
-			{
-				bestd = dist[v];
-				best = v;
-				bestjump = true;
-			}
-		}
+		boolean bestjump;
+		INT32 best = K_NavStep(n, dist, &bestjump);
 
 		if (best < 0)
 			break;
@@ -1437,7 +1808,7 @@ static boolean K_BotNavGetTargetInternal(player_t *player, fixed_t *tx, fixed_t 
 	// head for the closest nearby cell that has a route.
 	if (n < 0 || dist[n] == NAV_INF)
 	{
-		INT32 r, cx = (mo->x - navorgx) / navcell, cy = (mo->y - navorgy) / navcell;
+		INT32 r, cx = K_NavCellIndex(mo->x, navorgx), cy = K_NavCellIndex(mo->y, navorgy);
 		INT32 best = -1;
 		fixed_t bestdist = INT32_MAX;
 
@@ -1534,6 +1905,203 @@ static boolean K_BotNavGetTargetInternal(player_t *player, fixed_t *tx, fixed_t 
 }
 
 // ---------------------------------------------------------------------------
+// Data for the racing line (k_botline.c, docs/RACING_BOT.md Phase 2c)
+// ---------------------------------------------------------------------------
+
+boolean K_BotNavReady(void)
+{
+	if (!navbuilt)
+		K_BotNavBuild();
+	return !navfailed;
+}
+
+// One lap along the routes: from a player start, follow the distance
+// fields of every target in lap order (skipping ones with no route) to the
+// finish line, then record the next full lap, finish line to finish line.
+// Recording the second lap means the loop starts and ends where a lap
+// really begins, wherever the starts are placed.
+INT32 K_BotNavLapPath(botnavpt_t **out)
+{
+	INT32 i, t, lap, cur = -1, len = 0, maxlen = 1024, steps = 0;
+	boolean isjump = false; // the last step was a jump (kept across legs)
+	botnavpt_t *pts;
+
+	*out = NULL;
+
+	if (!K_BotNavReady())
+		return 0;
+
+	for (i = 0; i < numcoopstarts && cur < 0; i++)
+	{
+		fixed_t x, y;
+		sector_t *sec;
+
+		if (!playerstarts[i])
+			continue;
+		x = playerstarts[i]->x << FRACBITS;
+		y = playerstarts[i]->y << FRACBITS;
+		sec = R_PointInSubsector(x, y)->sector;
+		cur = K_NavNodeAt(x, y, P_GetZAt(sec->f_slope, x, y, sec->floorheight));
+	}
+
+	if (cur < 0)
+		return 0;
+
+	pts = Z_Malloc(maxlen * sizeof (botnavpt_t), PU_STATIC, NULL);
+
+	for (lap = 0; lap < 2; lap++)
+	{
+		for (t = 0; t < numnavtargets; t++)
+		{
+			const UINT32 *dist = navdist + (size_t)t * numnavnodes;
+
+			if (dist[cur] == NAV_INF)
+				continue;
+
+			for (;;)
+			{
+				if (lap == 1)
+				{
+					if (len >= maxlen)
+					{
+						maxlen *= 2;
+						pts = Z_Realloc(pts, maxlen * sizeof (botnavpt_t), PU_STATIC, NULL);
+					}
+					pts[len].x = K_NavCellX(navnodes[cur].cx);
+					pts[len].y = K_NavCellY(navnodes[cur].cy);
+					pts[len].z = navnodes[cur].z;
+					pts[len].node = cur;
+					pts[len].jump = isjump;
+					len++;
+				}
+
+				if (dist[cur] == 0)
+					break;
+
+				cur = K_NavStep(cur, dist, &isjump);
+				if (cur < 0 || ++steps > 4*numnavnodes)
+				{
+					Z_Free(pts);
+					return 0;
+				}
+			}
+
+			// The target cell is recorded once, as the start of the next leg.
+			if (lap == 1 && len > 0)
+				len--;
+		}
+	}
+
+	*out = pts;
+	return len;
+}
+
+fixed_t K_BotNavFreeWidth(fixed_t x, fixed_t y, fixed_t z, fixed_t ux, fixed_t uy, fixed_t maxw, UINT8 *edge)
+{
+	INT32 cur, k;
+	fixed_t step, w = 0;
+	boolean offroadok;
+
+	*edge = BOTNAV_EDGE_WALL;
+
+	if (!navbuilt || navfailed)
+		return 0;
+
+	cur = K_NavNodeAt(x, y, z);
+	if (cur < 0)
+		return 0;
+
+	// Starting on offroad (the route has no other way): it's not an edge here.
+	offroadok = !!(navnodes[cur].flags & NAVF_OFFROAD);
+	step = navcell/4;
+
+	for (k = 1; ; k++)
+	{
+		fixed_t d = k*step, px, py;
+		INT32 cx, cy, dcx, dcy;
+
+		if (d > maxw)
+		{
+			*edge = BOTNAV_EDGE_NONE;
+			return maxw;
+		}
+
+		px = x + FixedMul(ux, d);
+		py = y + FixedMul(uy, d);
+		if (px < navorgx || py < navorgy)
+			return w;
+		cx = K_NavCellIndex(px, navorgx);
+		cy = K_NavCellIndex(py, navorgy);
+		if (cx >= navw || cy >= navh)
+			return w;
+
+		dcx = cx - navnodes[cur].cx;
+		dcy = cy - navnodes[cur].cy;
+
+		if (dcx || dcy)
+		{
+			INT32 dir, next;
+
+			if (abs(dcx) > 1 || abs(dcy) > 1)
+				return w;
+
+			for (dir = 0; dir < 8; dir++)
+				if (navdx[dir] == dcx && navdy[dir] == dcy)
+					break;
+
+			next = navnodes[cur].nbr[dir];
+			if (next < 0)
+			{
+				if (navnodes[cur].flags & NAVF_PITEDGE)
+					*edge = BOTNAV_EDGE_PIT;
+				return w;
+			}
+
+			if (!offroadok && (navnodes[next].flags & NAVF_OFFROAD))
+			{
+				*edge = BOTNAV_EDGE_OFFROAD;
+				return w;
+			}
+
+			cur = next;
+		}
+
+		w = d;
+	}
+}
+
+boolean K_BotNavSurfaceZ(fixed_t x, fixed_t y, fixed_t *z)
+{
+	INT32 n;
+
+	if (!navbuilt || navfailed)
+		return false;
+
+	n = K_NavNodeAt(x, y, *z);
+	if (n < 0)
+		return false;
+
+	*z = navnodes[n].z;
+	return true;
+}
+
+INT32 K_BotNavGateAt(fixed_t x, fixed_t y, fixed_t z)
+{
+	INT32 n;
+
+	if (!navbuilt || navfailed)
+		return -2;
+
+	n = K_NavNodeAt(x, y, z);
+	return (n >= 0) ? navgate[n] : -2;
+}
+
+boolean K_BotNavTrace(fixed_t x1, fixed_t y1, fixed_t z1, fixed_t x2, fixed_t y2)
+{
+	return K_NavCanMove(x1, y1, z1, x2, y2);
+}
+
+// ---------------------------------------------------------------------------
 // Developer dump
 // ---------------------------------------------------------------------------
 
@@ -1546,6 +2114,7 @@ static boolean K_BotNavGetTargetInternal(player_t *player, fixed_t *tx, fixed_t 
 //                                                several nodes per cell = layers;
 //                                                dist: -1 = no route)
 //   jump <fromid> <toid> <cost>
+//   line ...                                    (racing line, see K_BotLineDump)
 void K_BotNavDump(const char *path)
 {
 	FILE *f;
@@ -1595,6 +2164,8 @@ void K_BotNavDump(const char *path)
 
 	for (i = 0; i < numnavjumps; i++)
 		fprintf(f, "jump %d %d %u\n", navjumps[i].from, navjumps[i].to, navjumps[i].cost);
+
+	K_BotLineDump(f);
 
 	fclose(f);
 	CONS_Printf("botnavdump: wrote %s (%d cells, %d jumps)\n", path, numnavnodes, numnavjumps);

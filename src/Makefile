@@ -511,6 +511,7 @@ OBJS:=$(i_main_o) \
 		$(OBJDIR)/st_stuff.o \
 		$(OBJDIR)/k_bot.o      \
 		$(OBJDIR)/k_botnav.o   \
+		$(OBJDIR)/k_botline.o  \
 		$(OBJDIR)/k_director.o   \
 		$(OBJDIR)/k_kart.o   \
 		$(OBJDIR)/k_stats.o  \

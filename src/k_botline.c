@@ -1,0 +1,955 @@
+// SONIC ROBO BLAST 2 KART
+//-----------------------------------------------------------------------------
+// Copyright (C) 2026 by Luccas Rocigno de Medeiros.
+//
+// This program is free software distributed under the
+// terms of the GNU General Public License, version 2.
+// See the 'LICENSE' file for more details.
+//-----------------------------------------------------------------------------
+/// \file  k_botline.c
+/// \brief Race bot racing line: one optimal line per map, with a speed profile.
+///
+/// Design: docs/RACING_BOT.md §5.2.7 (steps 3 and 4) and Phase 2c.
+///
+/// Built once per map from the navigation grid (k_botnav.c), so it works on
+/// any course with no per-map data:
+///
+/// 1. Lap path: one lap along the routes, through every checkpoint gate
+///    (K_BotNavLapPath). It is a chain of grid cells, the corridor's spine.
+/// 2. Corridor: the spine is resampled every LINE_SPACING units and
+///    smoothed. At each sample, the free width to the left and right is
+///    measured across the grid (K_BotNavFreeWidth): walls, pits and offroad
+///    are edges. Keeping a margin from each edge gives the range of offsets
+///    the line may use.
+/// 3. Line: each offset moves, within its range, to where the time to
+///    drive the corners around it is lowest (the speed each corner allows
+///    comes from step 4's model), plus a small curvature penalty. Coarse to
+///    fine, from samples LINE_LEVELS apart down to LINE_FINE apart; the
+///    samples in between are placed on a spline. That gives the
+///    outside-apex-outside shape through curves.
+/// 4. Speed profile: from the line's curvature and the kart's turning model
+///    (K_GetKartTurnValue: the most a kart can turn per tic drops with
+///    speed), the fastest speed for each curve, reached by coasting from
+///    far enough before it. Worked out per bot at run time, because it
+///    depends on the kart's stats.
+///
+/// docs/RACING_BOT.md (Phase 2c) lists the line-building methods that were
+/// tried and why they were replaced.
+///
+/// Floating point is used throughout: this is AI-side data that only shapes
+/// the bots' ticcmds, which demos record. It is never simulation state.
+
+#include "doomdef.h"
+#include "doomstat.h"
+#include "d_player.h"
+#include "g_game.h"
+#include "i_system.h"
+#include "p_local.h"
+#include "p_setup.h"
+#include "r_main.h"
+#include "k_kart.h"
+#include "z_zone.h"
+#include <math.h>
+#include "k_bot.h" // cv_botdebug
+#include "k_botnav.h"
+#include "k_botline.h"
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+// --- Construction (map units, scaled by mapobjectscale) ---
+#define LINE_SPACING   32.0f   // between samples, about
+#define LINE_LEVELS    64      // sample count is a multiple of this (coarsest level step)
+#define LINE_FINE      4       // finest level step; samples in between are interpolated
+#define LINE_TANGENT   4       // samples on each side used for the spine's direction
+#define LINE_SMOOTHPASSES 3    // smoothing passes over the spine
+#define LINE_SMOOTHSPAN   8    // samples on each side averaged when smoothing it
+#define LINE_MAXWIDTH  1536    // widths are measured up to this
+#define LINE_MARGIN_WALL    24.0f  // kept from walls (plus the coarse width measure)
+#define LINE_MARGIN_PIT     80.0f  // kept from pit edges
+#define LINE_MARGIN_OFFROAD 8.0f   // kept from offroad
+#define LINE_JUMPPIN   3       // samples before and after a jump kept on the spine
+#define LINE_CURVCOST  1000.0f // penalty on curvature squared, against the time term
+#define LINE_ITERBASE  30      // passes per level: this times sqrt(level step)
+#define LINE_GOLDEN    20      // golden-section steps per sample move
+#define LINE_FOLD      0.8f    // on the inside of a spine curve, offsets stay within this times its radius
+#define LINE_BOUNDSPAN LINE_FINE // samples on each side whose bounds also apply
+// Samples on each side for the curvature that sets the speed: about the
+// look-ahead at speed. A kart following the line by pure pursuit cuts
+// anything tighter than that, so measuring finer finds corners it never
+// has to slow for.
+#define LINE_CURVSPAN  12
+
+// --- Following (map units; speeds in map units per tic) ---
+#define LINE_JOIN      256.0f  // join the line when closer than this
+#define LINE_LEAVE     448.0f  // leave it when farther than this
+#define LINE_JOINANGLE 60.0f   // join only when facing within this of the line
+#define LINE_LEAVEANGLE 100.0f // leave it when facing more than this away
+#define LINE_ZBELOW    96.0f   // a sample counts only if the kart is no more than this below it
+#define LINE_ZABOVE    400.0f  // ...and no more than this above it (bridges are higher apart)
+#define LINE_HORIZON   1600.0f // how far ahead curves are checked for the speed
+// How much of the turning model's limit the line asks for. Below 1 because
+// momentum follows the kart's facing with a lag (K_MomentumToFacing).
+#define LINE_GRIP      0.8f
+// Speed lost per map unit when coasting: momentum keeps ORIG_FRICTION
+// (about 0.96) of itself each tic, so about 0.04 of the speed per tic,
+// whatever the speed.
+#define LINE_COAST     0.04f
+#define LINE_CRESTSPAN  8      // samples on each side for a crest's vertical curvature
+#define LINE_CRESTLEDGE 32.0f  // a height change bigger than this between samples is a ledge, not a crest
+#define LINE_CRESTLOOK  1500.0f // how far after a crest a turn makes flying off it a problem
+#define LINE_CRESTTURN  0.26f  // that turn, in radians (15 degrees)
+
+typedef struct
+{
+	float cx, cy;   // spine (the lap path), resampled
+	fixed_t z;      // surface height: under the spine while building, then under the line
+	float nx, ny;   // unit normal, to the left of the direction of travel
+	float lo, hi;   // offsets allowed along the normal
+	float off;      // the line's offset
+	float x, y;     // the line: spine + off * normal
+	float curv;     // signed curvature of the line, 1/units, left positive
+	float crestv;   // speed above which the kart leaves the ground over a crest here before a turn, or 0 for none
+	float seg;      // length of the line from here to the next sample
+	UINT8 jump;     // part of a jump (or right before or after one)
+	UINT8 edgel, edger; // what limits the width (BOTNAV_EDGE_*)
+} linept_t;
+
+static linept_t *line = NULL;
+static INT32 numline = 0;
+static boolean linebuilt = false, linefailed = false;
+static float linelength = 0.0f;
+
+static struct
+{
+	INT32 idx;   // sample the player was nearest to last tic, or -1
+	boolean on;  // following the line (with hysteresis)
+} lineplayer[MAXPLAYERS];
+
+void K_BotLineResetPlayer(INT32 playernum)
+{
+	lineplayer[playernum].idx = -1;
+	lineplayer[playernum].on = false;
+}
+
+void K_BotLineReset(void)
+{
+	INT32 i;
+
+	if (line)
+		Z_Free(line);
+	line = NULL;
+	numline = 0;
+	linelength = 0.0f;
+	linebuilt = linefailed = false;
+
+	for (i = 0; i < MAXPLAYERS; i++)
+		K_BotLineResetPlayer(i);
+}
+
+static inline INT32 K_LineWrap(INT32 i)
+{
+	i %= numline;
+	return (i < 0) ? i + numline : i;
+}
+
+static inline float K_LineScale(void)
+{
+	return FIXED_TO_FLOAT(mapobjectscale);
+}
+
+// ---------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------
+
+static float K_LineMenger(float ax, float ay, float px, float py, float bx, float by);
+
+// Resample the lap path at equal spacing. The sample count is a multiple of
+// LINE_LEVELS so the coarse levels of the relaxation line up.
+static boolean K_LineResample(const botnavpt_t *pts, INT32 npts)
+{
+	float total = 0.0f, spacing, s, segstart;
+	INT32 i, k, seg;
+
+	for (i = 0; i < npts; i++)
+	{
+		const botnavpt_t *a = &pts[i], *b = &pts[(i + 1) % npts];
+		total += (float)hypot(FIXED_TO_FLOAT(b->x - a->x), FIXED_TO_FLOAT(b->y - a->y));
+	}
+
+	numline = (INT32)(total / (LINE_SPACING * K_LineScale() * LINE_LEVELS) + 0.5f) * LINE_LEVELS;
+	if (numline < 4*LINE_LEVELS)
+		return false;
+
+	spacing = total / numline;
+	line = Z_Calloc(numline * sizeof (linept_t), PU_STATIC, NULL);
+
+	seg = 0;
+	segstart = 0.0f;
+	for (k = 0; k < numline; k++)
+	{
+		const botnavpt_t *a, *b;
+		float len, t;
+
+		s = k * spacing;
+
+		for (;;)
+		{
+			a = &pts[seg];
+			b = &pts[(seg + 1) % npts];
+			len = (float)hypot(FIXED_TO_FLOAT(b->x - a->x), FIXED_TO_FLOAT(b->y - a->y));
+			if (s <= segstart + len || seg == npts - 1)
+				break;
+			segstart += len;
+			seg++;
+		}
+
+		t = (len > 0.0f) ? (s - segstart) / len : 0.0f;
+		if (t > 1.0f)
+			t = 1.0f;
+
+		line[k].cx = FIXED_TO_FLOAT(a->x) + t * FIXED_TO_FLOAT(b->x - a->x);
+		line[k].cy = FIXED_TO_FLOAT(a->y) + t * FIXED_TO_FLOAT(b->y - a->y);
+		line[k].z = a->z + (fixed_t)(t * (float)(b->z - a->z));
+		line[k].jump = b->jump; // on a jump segment
+	}
+
+	return true;
+}
+
+static void K_LineNormals(void)
+{
+	INT32 k;
+
+	for (k = 0; k < numline; k++)
+	{
+		linept_t *p = &line[k];
+		const linept_t *a = &line[K_LineWrap(k - LINE_TANGENT)], *b = &line[K_LineWrap(k + LINE_TANGENT)];
+		float tx = b->cx - a->cx, ty = b->cy - a->cy;
+		float tl = (float)hypot(tx, ty);
+
+		if (tl <= 0.0f)
+			tl = 1.0f;
+		p->nx = -ty / tl;
+		p->ny = tx / tl;
+	}
+}
+
+// Free width on both sides of sample k, along its normal (no margins).
+static void K_LineWidths(linept_t *p, float *wl, float *wr)
+{
+	fixed_t x = FLOAT_TO_FIXED(p->cx), y = FLOAT_TO_FIXED(p->cy);
+
+	*wl = FIXED_TO_FLOAT(K_BotNavFreeWidth(x, y, p->z, FLOAT_TO_FIXED(p->nx), FLOAT_TO_FIXED(p->ny),
+		LINE_MAXWIDTH*mapobjectscale, &p->edgel));
+	*wr = FIXED_TO_FLOAT(K_BotNavFreeWidth(x, y, p->z, FLOAT_TO_FIXED(-p->nx), FLOAT_TO_FIXED(-p->ny),
+		LINE_MAXWIDTH*mapobjectscale, &p->edger));
+}
+
+// The lap path is a chain of grid cells, with grid-sized kinks. Offsets
+// along normals that turn that sharply would cross each other, so smooth
+// it first (moving average). A point only moves if it stays on the grid,
+// on the same surface. (Moving it to the middle of the corridor instead
+// tied knots in it where the widths jump from one sample to the next.)
+static void K_LineSmoothSpine(void)
+{
+	INT32 pass, k, j;
+	float *nx = Z_Malloc(numline * 2 * sizeof (float), PU_STATIC, NULL);
+	float *ny = nx + numline;
+
+	for (pass = 0; pass < LINE_SMOOTHPASSES; pass++)
+	{
+		for (k = 0; k < numline; k++)
+		{
+			float sx = 0.0f, sy = 0.0f;
+			for (j = -LINE_SMOOTHSPAN; j <= LINE_SMOOTHSPAN; j++)
+			{
+				sx += line[K_LineWrap(k + j)].cx;
+				sy += line[K_LineWrap(k + j)].cy;
+			}
+			nx[k] = sx / (2*LINE_SMOOTHSPAN + 1);
+			ny[k] = sy / (2*LINE_SMOOTHSPAN + 1);
+		}
+
+		for (k = 0; k < numline; k++)
+		{
+			linept_t *p = &line[k];
+			fixed_t z = p->z;
+
+			if (p->jump)
+				continue;
+			if (K_BotNavSurfaceZ(FLOAT_TO_FIXED(nx[k]), FLOAT_TO_FIXED(ny[k]), &z)
+				&& abs(z - p->z) <= FixedMul(MAXSTEPMOVE, mapobjectscale))
+			{
+				p->cx = nx[k];
+				p->cy = ny[k];
+				p->z = z;
+			}
+		}
+	}
+
+	Z_Free(nx);
+}
+
+static void K_LineCorridor(void)
+{
+	INT32 k, j;
+	float sc = K_LineScale();
+
+	K_LineSmoothSpine();
+	K_LineNormals();
+
+	for (k = 0; k < numline; k++)
+	{
+		linept_t *p = &line[k];
+		float wl, wr, ml, mr;
+
+		if (p->jump)
+			continue; // pinned below
+
+		K_LineWidths(p, &wl, &wr);
+
+#define EDGEMARGIN(e) (((e) == BOTNAV_EDGE_PIT ? LINE_MARGIN_PIT \
+	: (e) == BOTNAV_EDGE_OFFROAD ? LINE_MARGIN_OFFROAD \
+	: (e) == BOTNAV_EDGE_WALL ? LINE_MARGIN_WALL : 0.0f) * sc)
+
+		ml = EDGEMARGIN(p->edgel);
+		mr = EDGEMARGIN(p->edger);
+#undef EDGEMARGIN
+
+		p->hi = wl - ml;
+		p->lo = -(wr - mr);
+		if (p->lo > p->hi)
+			p->lo = p->hi = (p->lo + p->hi) / 2.0f; // too narrow for both margins
+	}
+
+	// The widths are measured to whole grid cells, so the edges they give
+	// are jagged. Use the tightest bound nearby, so the line can't hug a
+	// grid step.
+	{
+		float *lo = Z_Malloc(numline * 2 * sizeof (float), PU_STATIC, NULL);
+		float *hi = lo + numline;
+
+		for (k = 0; k < numline; k++)
+		{
+			lo[k] = line[k].lo;
+			hi[k] = line[k].hi;
+			for (j = -LINE_BOUNDSPAN; j <= LINE_BOUNDSPAN; j++)
+			{
+				const linept_t *q = &line[K_LineWrap(k + j)];
+				if (q->jump)
+					continue;
+				lo[k] = max(lo[k], q->lo);
+				hi[k] = min(hi[k], q->hi);
+			}
+		}
+		for (k = 0; k < numline; k++)
+		{
+			if (line[k].jump)
+				continue;
+			line[k].lo = lo[k];
+			line[k].hi = hi[k];
+			if (line[k].lo > line[k].hi)
+				line[k].lo = line[k].hi = (lo[k] + hi[k]) / 2.0f;
+		}
+		Z_Free(lo);
+	}
+
+	// Offsets toward the inside of a curve of the spine, farther than its
+	// radius, would make neighbouring samples cross over each other.
+	for (k = 0; k < numline; k++)
+	{
+		linept_t *p = &line[k];
+		const linept_t *a = &line[K_LineWrap(k - LINE_TANGENT)], *b = &line[K_LineWrap(k + LINE_TANGENT)];
+		float curv = K_LineMenger(a->cx, a->cy, p->cx, p->cy, b->cx, b->cy);
+
+		if (curv > 1e-6f)
+			p->hi = min(p->hi, LINE_FOLD / curv);
+		else if (curv < -1e-6f)
+			p->lo = max(p->lo, -LINE_FOLD / -curv);
+		if (p->lo > p->hi)
+			p->lo = p->hi = (p->lo + p->hi) / 2.0f;
+	}
+
+	// Jumps are flown straight along the spine, and lined up for before.
+	for (k = 0; k < numline; k++)
+	{
+		if (!line[k].jump)
+			continue;
+		for (j = -LINE_JUMPPIN; j <= LINE_JUMPPIN; j++)
+		{
+			linept_t *p = &line[K_LineWrap(k + j)];
+			p->lo = p->hi = 0.0f;
+		}
+	}
+}
+
+static inline void K_LinePos(INT32 i, float *x, float *y)
+{
+	*x = line[i].cx + line[i].off * line[i].nx;
+	*y = line[i].cy + line[i].off * line[i].ny;
+}
+
+// Signed curvature of the circle through three points (left positive).
+static float K_LineMenger(float ax, float ay, float px, float py, float bx, float by)
+{
+	float x1 = px - ax, y1 = py - ay, x2 = bx - px, y2 = by - py;
+	float la = (float)hypot(x1, y1), lb = (float)hypot(x2, y2), lc = (float)hypot(bx - ax, by - ay);
+
+	if (la <= 0.0f || lb <= 0.0f || lc <= 0.0f)
+		return 0.0f;
+	return 2.0f * (x1 * y2 - y1 * x2) / (la * lb * lc);
+}
+
+// Top speed of a middle-stats kart (speed 5) at the current game speed, in
+// units per tic: the reference the line is optimised for. Same formula as
+// K_GetKartSpeed without boosts; the line is shared by every bot, whatever
+// its stats.
+static float K_LineRefTopSpeed(void)
+{
+	fixed_t g_cc = (gamespeed == 0) ? 53248 + 3072 : (gamespeed == 2) ? 77824 + 3072 : 65536 + 3072;
+	return FIXED_TO_FLOAT(FixedMul(FixedMul((150 + 5*3) << 14, g_cc), mapobjectscale));
+}
+
+static float K_LineCornerSpeed(float curv, float topspeed, float weight);
+
+// Cost of the line around sample i at level 'step': the time to drive the
+// three corners next to it at the speed each one allows, plus a small
+// penalty on curvature. The time term alone is flat on gentle curves (the
+// kart is at top speed anyway), which would let the line wiggle there.
+static float K_LineLocalCost(INT32 i, INT32 step, float topspeed)
+{
+	float cost = 0.0f;
+	INT32 d;
+
+	for (d = -1; d <= 1; d++)
+	{
+		INT32 j = K_LineWrap(i + d*step);
+		float xa, ya, xp, yp, xb, yb, k, l, v;
+
+		K_LinePos(K_LineWrap(j - step), &xa, &ya);
+		K_LinePos(j, &xp, &yp);
+		K_LinePos(K_LineWrap(j + step), &xb, &yb);
+
+		k = line[j].jump ? 0.0f : K_LineMenger(xa, ya, xp, yp, xb, yb);
+		l = ((float)hypot(xp - xa, yp - ya) + (float)hypot(xb - xp, yb - yp)) / 2.0f;
+		v = min(K_LineCornerSpeed(k, topspeed, 5.0f), topspeed);
+		cost += l * (1.0f / v + LINE_CURVCOST * k * k);
+	}
+
+	return cost;
+}
+
+// One level of the optimisation, over the samples that are multiples of
+// 'step': each sample in turn moves along its normal, within its range, to
+// where the local cost is lowest (golden-section search over a window that
+// shrinks with the level). Every move lowers the cost, so it can't diverge.
+static void K_LineRelax(INT32 step, float topspeed)
+{
+	const float gr = 0.6180340f;
+	INT32 m, it, g, count = numline / step;
+	INT32 iters = (INT32)(LINE_ITERBASE * sqrtf((float)step));
+	float window = step * LINE_SPACING * K_LineScale();
+
+	for (it = 0; it < iters; it++)
+	{
+		float maxmove = 0.0f;
+
+		for (m = 0; m < count; m++)
+		{
+			INT32 i = m * step;
+			linept_t *p = &line[i];
+			float a, b, x1, x2, f1, f2, o0, c0;
+
+			if (p->lo >= p->hi)
+			{
+				p->off = p->lo;
+				continue;
+			}
+
+			o0 = p->off;
+			c0 = K_LineLocalCost(i, step, topspeed);
+			a = max(p->lo, o0 - window);
+			b = min(p->hi, o0 + window);
+
+			x1 = b - gr * (b - a);
+			x2 = a + gr * (b - a);
+			p->off = x1; f1 = K_LineLocalCost(i, step, topspeed);
+			p->off = x2; f2 = K_LineLocalCost(i, step, topspeed);
+
+			for (g = 0; g < LINE_GOLDEN; g++)
+			{
+				if (f1 < f2)
+				{
+					b = x2; x2 = x1; f2 = f1;
+					x1 = b - gr * (b - a);
+					p->off = x1; f1 = K_LineLocalCost(i, step, topspeed);
+				}
+				else
+				{
+					a = x1; x1 = x2; f1 = f2;
+					x2 = a + gr * (b - a);
+					p->off = x2; f2 = K_LineLocalCost(i, step, topspeed);
+				}
+			}
+
+			if (min(f1, f2) < c0)
+				p->off = (f1 < f2) ? x1 : x2;
+			else
+				p->off = o0;
+
+			if (fabsf(p->off - o0) > maxmove)
+				maxmove = fabsf(p->off - o0);
+		}
+
+		if (maxmove < 0.05f)
+			break;
+	}
+}
+
+static void K_LineOptimize(void)
+{
+	INT32 step, i;
+	float topspeed = K_LineRefTopSpeed();
+
+	for (step = LINE_LEVELS; step >= LINE_FINE; step /= 2)
+	{
+		K_LineRelax(step, topspeed);
+
+		if (step == LINE_FINE)
+			break;
+
+		// Start the next level's new samples halfway between this level's.
+		for (i = step/2; i < numline; i += step)
+		{
+			linept_t *p = &line[i];
+			p->off = (line[K_LineWrap(i - step/2)].off + line[K_LineWrap(i + step/2)].off) / 2.0f;
+			if (p->off > p->hi)
+				p->off = p->hi;
+			if (p->off < p->lo)
+				p->off = p->lo;
+		}
+	}
+
+	// The finest level is LINE_FINE samples apart: below that, the spine
+	// still carries the grid's noise. The samples in between are placed on
+	// a Catmull-Rom curve through the optimised ones.
+	for (i = 0; i < numline; i += LINE_FINE)
+		K_LinePos(i, &line[i].x, &line[i].y);
+
+	for (i = 0; i < numline; i += LINE_FINE)
+	{
+		const linept_t *p0 = &line[K_LineWrap(i - LINE_FINE)], *p1 = &line[i];
+		const linept_t *p2 = &line[K_LineWrap(i + LINE_FINE)], *p3 = &line[K_LineWrap(i + 2*LINE_FINE)];
+		INT32 j;
+
+		for (j = 1; j < LINE_FINE; j++)
+		{
+			float t = (float)j / LINE_FINE, t2 = t*t, t3 = t2*t;
+			linept_t *q = &line[K_LineWrap(i + j)];
+
+			q->x = 0.5f * (2.0f*p1->x + (p2->x - p0->x)*t + (2.0f*p0->x - 5.0f*p1->x + 4.0f*p2->x - p3->x)*t2 + (3.0f*p1->x - p0->x - 3.0f*p2->x + p3->x)*t3);
+			q->y = 0.5f * (2.0f*p1->y + (p2->y - p0->y)*t + (2.0f*p0->y - 5.0f*p1->y + 4.0f*p2->y - p3->y)*t2 + (3.0f*p1->y - p0->y - 3.0f*p2->y + p3->y)*t3);
+			// keep 'off' meaningful for the dump and debug output
+			q->off = (q->x - q->cx) * q->nx + (q->y - q->cy) * q->ny;
+		}
+	}
+}
+
+// The line must still pass through every checkpoint gate the spine passes
+// through, or the bots would miss a checkpoint and their laps wouldn't
+// count. Where it misses one, keep that stretch on the spine and relax again.
+// Returns the number of gates that were missed.
+static INT32 K_LineCheckGates(void)
+{
+	INT32 *spinegate = Z_Malloc(numline * sizeof (INT32), PU_STATIC, NULL);
+	INT32 k, j, missed = 0;
+
+	for (k = 0; k < numline; k++)
+		spinegate[k] = K_BotNavGateAt(FLOAT_TO_FIXED(line[k].cx), FLOAT_TO_FIXED(line[k].cy), line[k].z);
+
+	for (k = 0; k < numline; k++)
+	{
+		INT32 g = spinegate[k], end;
+		boolean found = false;
+
+		// Only at the first sample of each stretch of spine inside a gate.
+		if (g < 0 || spinegate[K_LineWrap(k - 1)] == g)
+			continue;
+
+		for (end = k; end < k + numline - 1 && spinegate[K_LineWrap(end + 1)] == g; end++)
+			;
+
+		// Does the line touch the gate along that stretch (or a little around it)?
+		for (j = k - 2*LINE_FINE; j <= end + 2*LINE_FINE && !found; j++)
+		{
+			INT32 w = K_LineWrap(j);
+			found = (K_BotNavGateAt(FLOAT_TO_FIXED(line[w].x), FLOAT_TO_FIXED(line[w].y), line[w].z) == g);
+		}
+
+		if (found)
+			continue;
+
+		missed++;
+		for (j = k; j <= end; j++)
+			line[K_LineWrap(j)].lo = line[K_LineWrap(j)].hi = 0.0f;
+	}
+
+	Z_Free(spinegate);
+	return missed;
+}
+
+static void K_LineCurvature(void)
+{
+	INT32 k;
+	float *raw = Z_Malloc(numline * sizeof (float), PU_STATIC, NULL);
+
+	for (k = 0; k < numline; k++)
+	{
+		const linept_t *a = &line[K_LineWrap(k - LINE_CURVSPAN)], *p = &line[k], *b = &line[K_LineWrap(k + LINE_CURVSPAN)];
+
+		raw[k] = K_LineMenger(a->x, a->y, p->x, p->y, b->x, b->y);
+		line[k].seg = (float)hypot(line[K_LineWrap(k + 1)].x - p->x, line[K_LineWrap(k + 1)].y - p->y);
+	}
+
+	for (k = 0; k < numline; k++)
+		line[k].curv = (raw[K_LineWrap(k - 1)] + raw[k] + raw[K_LineWrap(k + 1)]) / 3.0f;
+
+	Z_Free(raw);
+}
+
+// Crests (MAP02, before checkpoint 10): where the road stops rising, a fast
+// kart leaves the ground (a slope launch keeps its speed along the slope,
+// P_SlopeLaunch) and flies straight on its momentum. Before a turn, it then
+// sails off the road. Over a crest with vertical curvature kv (the slope
+// dropping by kv per unit), the ground falls away faster than gravity
+// pulls the kart down above v = sqrt(g / kv). That limit applies only where
+// the line turns more than LINE_CRESTTURN within LINE_CRESTLOOK after the
+// crest: flying straight on a straight is harmless.
+static void K_LineCrests(void)
+{
+	INT32 k, j;
+	float g = FIXED_TO_FLOAT(FixedMul(gravity, mapobjectscale)), sc = K_LineScale();
+	float ledge = LINE_CRESTLEDGE * sc;
+
+	for (k = 0; k < numline; k++)
+	{
+		const linept_t *a = &line[K_LineWrap(k - LINE_CRESTSPAN)], *p = &line[k], *b = &line[K_LineWrap(k + LINE_CRESTSPAN)];
+		float d1 = 0.0f, d2 = 0.0f, za = FIXED_TO_FLOAT(a->z), zp = FIXED_TO_FLOAT(p->z), zb = FIXED_TO_FLOAT(b->z);
+		float kv, turn = 0.0f, dist = 0.0f;
+		boolean skip = false;
+
+		line[k].crestv = 0.0f;
+
+		for (j = -LINE_CRESTSPAN; j < LINE_CRESTSPAN; j++)
+		{
+			const linept_t *q = &line[K_LineWrap(k + j)], *r = &line[K_LineWrap(k + j + 1)];
+			if (q->jump || abs(r->z - q->z) > FLOAT_TO_FIXED(ledge))
+				skip = true; // a jump or a ledge, not a crest of the road
+			if (j < 0)
+				d1 += q->seg;
+			else
+				d2 += q->seg;
+		}
+		if (skip || d1 <= 0.0f || d2 <= 0.0f)
+			continue;
+
+		kv = ((zp - za) / d1 - (zb - zp) / d2) / ((d1 + d2) / 2.0f);
+		if (kv <= 0.0f)
+			continue;
+
+		for (j = k; dist < LINE_CRESTLOOK * sc; j = K_LineWrap(j + 1))
+		{
+			turn += line[j].curv * line[j].seg;
+			dist += line[j].seg;
+		}
+		if (fabsf(turn) < LINE_CRESTTURN)
+			continue;
+
+		line[k].crestv = sqrtf(g / kv);
+	}
+}
+
+static void K_BotLineBuild(void)
+{
+	precise_t start = I_GetPreciseTime();
+	UINT64 precision = I_GetPrecisePrecision();
+	botnavpt_t *pts = NULL;
+	INT32 npts, k, round, missed = 0, blocked = 0, pinned = 0, flips = 0;
+	float closegap = 0.0f, minw = 1e9f, maxw = 0.0f;
+
+	K_BotLineReset();
+	linebuilt = true;
+	linefailed = true;
+
+	npts = K_BotNavLapPath(&pts);
+	if (npts < 3)
+	{
+		if (pts)
+			Z_Free(pts);
+		CONS_Printf("Bot racing line: no lap path\n");
+		return;
+	}
+
+	closegap = FIXED_TO_FLOAT(P_AproxDistance(pts[npts-1].x - pts[0].x, pts[npts-1].y - pts[0].y));
+
+	if (!K_LineResample(pts, npts))
+	{
+		Z_Free(pts);
+		if (line)
+			Z_Free(line);
+		line = NULL;
+		numline = 0;
+		CONS_Printf("Bot racing line: lap too short\n");
+		return;
+	}
+	Z_Free(pts);
+
+	K_LineCorridor();
+
+	for (round = 0; round < 4; round++)
+	{
+		K_LineOptimize();
+		missed = K_LineCheckGates();
+		if (!missed)
+			break;
+	}
+
+	K_LineCurvature();
+
+	// The line's own surface height (it can be far to the side of the spine,
+	// on a sloped road). Used to place bots on the right layer.
+	for (k = 0; k < numline; k++)
+	{
+		fixed_t z = line[k].z;
+		if (K_BotNavSurfaceZ(FLOAT_TO_FIXED(line[k].x), FLOAT_TO_FIXED(line[k].y), &z))
+			line[k].z = z;
+	}
+
+	K_LineCrests();
+
+	linelength = 0.0f;
+	for (k = 0; k < numline; k++)
+	{
+		linept_t *p = &line[k];
+		const linept_t *n = &line[K_LineWrap(k + 1)];
+
+		linelength += p->seg;
+		if (p->nx * n->nx + p->ny * n->ny < 0.7f)
+			flips++; // the spine turns too sharply here for its normals
+		if (p->lo >= p->hi)
+			pinned++;
+		else
+		{
+			minw = min(minw, p->hi - p->lo);
+			maxw = max(maxw, p->hi - p->lo);
+		}
+
+		// Every step of the line should be driveable (it can cut a corner
+		// between two samples). Jumps aren't driveable by definition.
+		if (!p->jump && !n->jump && !K_BotNavTrace(FLOAT_TO_FIXED(p->x), FLOAT_TO_FIXED(p->y), p->z,
+			FLOAT_TO_FIXED(n->x), FLOAT_TO_FIXED(n->y)))
+		{
+			if (cv_botdebug.value >= 1 && blocked < 8)
+				CONS_Printf("Bot racing line: blocked step at sample %d (%.0f,%.0f)\n", k, p->x, p->y);
+			blocked++;
+		}
+	}
+
+	linefailed = false;
+
+	CONS_Printf("Bot racing line: %d samples, %.0f units (spine %.0f), %d pinned, usable width %.0f to %.0f, "
+		"%d blocked steps, %d normal flips, %d gates re-pinned, closing gap %.0f, %.1f ms\n",
+		numline, linelength, numline * LINE_SPACING * K_LineScale(), pinned,
+		pinned < numline ? minw : 0.0f, maxw, blocked, flips, missed, closegap,
+		(double)(I_GetPreciseTime() - start) * 1000.0 / (double)precision);
+}
+
+// ---------------------------------------------------------------------------
+// Following
+// ---------------------------------------------------------------------------
+
+// Fastest speed (units/tic) a kart can hold on a curve of curvature 'curv'.
+// K_GetKartTurnValue scales the full turn (KART_FULLTURN, in angle units
+// >> 16 per tic) by (3T - v) / (3T + weight), with T the kart's top speed
+// in whole units. A curve needs a turn rate of v * curv radians per tic, so
+// the limit is v * curv = grip * A * (3T - v) / (3T + w), solved for v.
+static float K_LineCornerSpeed(float curv, float topspeed, float weight)
+{
+	const float a = LINE_GRIP * KART_FULLTURN * 2.0f * (float)M_PI / 65536.0f;
+	float t3 = 3.0f * topspeed;
+
+	return a * t3 / (fabsf(curv) * (t3 + weight) + a);
+}
+
+// Nearest sample to (x,y,z) on the right layer, searching [from, from+count).
+static INT32 K_LineNearest(float x, float y, fixed_t z, INT32 from, INT32 count, float *bestdist)
+{
+	INT32 j, best = -1;
+	float bestd2 = 1e30f, sc = K_LineScale();
+	fixed_t below = FLOAT_TO_FIXED(LINE_ZBELOW * sc), above = FLOAT_TO_FIXED(LINE_ZABOVE * sc);
+
+	for (j = 0; j < count; j++)
+	{
+		INT32 k = K_LineWrap(from + j);
+		float dx, dy, d2;
+
+		if (z < line[k].z - below || z > line[k].z + above)
+			continue;
+
+		dx = line[k].x - x;
+		dy = line[k].y - y;
+		d2 = dx*dx + dy*dy;
+		if (d2 < bestd2)
+		{
+			bestd2 = d2;
+			best = k;
+		}
+	}
+
+	*bestdist = (best >= 0) ? sqrtf(bestd2) : 1e30f;
+	return best;
+}
+
+boolean K_BotLineSteer(player_t *player, fixed_t *tx, fixed_t *ty, fixed_t *speed)
+{
+	INT32 pnum = (INT32)(player - players);
+	mobj_t *mo = player->mo;
+	float x, y, dist, sc, v, look, togo, t, segx, segy, seglen, facing, linedir, diff, vt, d;
+	float topspeed, weight;
+	INT32 k, j, next;
+
+	if (!mo || !K_BotNavReady())
+		return false;
+
+	if (!linebuilt)
+		K_BotLineBuild();
+
+	if (linefailed)
+		return false;
+
+	sc = K_LineScale();
+	x = FIXED_TO_FLOAT(mo->x);
+	y = FIXED_TO_FLOAT(mo->y);
+
+	// Where on the line: near last tic's sample, else anywhere (respawned,
+	// knocked away, or first time).
+	k = -1;
+	dist = 1e30f;
+	if (lineplayer[pnum].idx >= 0)
+		k = K_LineNearest(x, y, mo->z, lineplayer[pnum].idx - 8, 48, &dist);
+	if (k < 0 || dist > LINE_JOIN * sc)
+	{
+		float gd;
+		INT32 g = K_LineNearest(x, y, mo->z, 0, numline, &gd);
+		if (g >= 0 && gd < dist)
+		{
+			k = g;
+			dist = gd;
+		}
+	}
+
+	lineplayer[pnum].idx = k;
+	if (k < 0)
+	{
+		lineplayer[pnum].on = false;
+		return false;
+	}
+
+	// Facing along the line?
+	next = K_LineWrap(k + 1);
+	linedir = (float)atan2(line[next].y - line[k].y, line[next].x - line[k].x);
+	facing = (float)((double)mo->angle * (2.0 * M_PI / 4294967296.0));
+	diff = (float)fabs(remainder(facing - linedir, 2.0 * M_PI)) * 180.0f / (float)M_PI;
+
+	if (lineplayer[pnum].on)
+		lineplayer[pnum].on = (dist <= LINE_LEAVE * sc && diff <= LINE_LEAVEANGLE);
+	else
+		lineplayer[pnum].on = (dist <= LINE_JOIN * sc && diff <= LINE_JOINANGLE);
+
+	if (!lineplayer[pnum].on)
+		return false;
+
+	// Project onto the segment k -> next.
+	segx = line[next].x - line[k].x;
+	segy = line[next].y - line[k].y;
+	seglen = line[k].seg;
+	t = (seglen > 0.0f) ? ((x - line[k].x) * segx + (y - line[k].y) * segy) / (seglen * seglen) : 0.0f;
+	if (t < 0.0f)
+		t = 0.0f;
+	if (t > 1.0f)
+		t = 1.0f;
+
+	// Look ahead along the line, farther at speed.
+	v = FIXED_TO_FLOAT(player->speed);
+	look = (128.0f * sc) + 6.0f * v;
+	togo = look + t * seglen;
+	j = k;
+	while (togo > line[j].seg && togo > 0.0f)
+	{
+		togo -= line[j].seg;
+		j = K_LineWrap(j + 1);
+	}
+	{
+		INT32 jn = K_LineWrap(j + 1);
+		float f = (line[j].seg > 0.0f) ? togo / line[j].seg : 0.0f;
+		*tx = FLOAT_TO_FIXED(line[j].x + f * (line[jn].x - line[j].x));
+		*ty = FLOAT_TO_FIXED(line[j].y + f * (line[jn].y - line[j].y));
+	}
+
+	// Speed: the slowest of the coming curves, plus what coasting loses on
+	// the way there.
+	topspeed = FIXED_TO_FLOAT(K_GetKartSpeed(player, false));
+	weight = (float)player->kartweight;
+	vt = 1e9f;
+	d = -t * seglen;
+	for (j = k; d < LINE_HORIZON * sc; j = K_LineWrap(j + 1))
+	{
+		if (!line[j].jump)
+		{
+			float lim = K_LineCornerSpeed(line[j].curv, topspeed, weight);
+			if (line[j].crestv > 0.0f && line[j].crestv < lim)
+				lim = line[j].crestv;
+			lim += LINE_COAST * max(d, 0.0f);
+			if (lim < vt)
+				vt = lim;
+		}
+		d += line[j].seg;
+	}
+	*speed = FLOAT_TO_FIXED(min(vt, 200.0f * sc));
+
+	if (cv_botdebug.value >= 2 && leveltime % TICRATE == 0)
+		CONS_Printf("bot %d line idx=%d/%d off=%.0f off-line=%.0f v=%.1f vt=%.1f -> steer %d,%d\n",
+			pnum, k, numline, line[k].off, dist, v, vt, *tx >> FRACBITS, *ty >> FRACBITS);
+
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Developer dump
+// ---------------------------------------------------------------------------
+
+// Appended to the botnavdump file, one record per line:
+//   linehdr <samples> <length>
+//   line <k> <x> <y> <z> <spinex> <spiney> <lo> <hi> <off> <curv*1e6> <jump> <edgel> <edger> <nx> <ny>
+//   (map units; lo/hi/off along the normal, left positive)
+void K_BotLineDump(FILE *f)
+{
+	INT32 k;
+
+	if (!linebuilt)
+		K_BotLineBuild();
+
+	if (linefailed)
+		return;
+
+	fprintf(f, "linehdr %d %.0f\n", numline, linelength);
+	for (k = 0; k < numline; k++)
+	{
+		const linept_t *p = &line[k];
+		fprintf(f, "line %d %.1f %.1f %d %.1f %.1f %.1f %.1f %.1f %.1f %d %d %d %.4f %.4f\n", k,
+			p->x, p->y, p->z >> FRACBITS, p->cx, p->cy, p->lo, p->hi, p->off,
+			p->curv * 1e6f, p->jump, p->edgel, p->edger, p->nx, p->ny);
+	}
+}

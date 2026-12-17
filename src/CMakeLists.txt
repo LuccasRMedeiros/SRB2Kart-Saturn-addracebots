@@ -175,6 +175,7 @@ set(SRB2_CORE_GAME_SOURCES
 	p_user.c
 	k_bot.c
 	k_botnav.c
+	k_botline.c
 	k_director.c
 	k_kart.c
 	k_stats.c
@@ -192,6 +193,7 @@ set(SRB2_CORE_GAME_SOURCES
 	p_tick.h
 	k_bot.h
 	k_botnav.h
+	k_botline.h
 	k_director.h
 	k_kart.h
 	k_stats.h
