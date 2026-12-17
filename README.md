@@ -1,6 +1,13 @@
-# SRB2Kart: Saturn
+# SRB2Kart: Offline
 
 [SRB2Kart](https://srb2.org/mods/) is a kart racing mod based on the 3D Sonic the Hedgehog fangame [Sonic Robo Blast 2](https://srb2.org/), based on a modified version of [Doom Legacy](http://doomlegacy.sourceforge.net/).
+
+This project is a fork of Saturn, going back from version 8.3, their project has evolved a lot since, and this repository don't reflect it. Anyway, i've being working on the possiblity of playing it entire offline with bots 
+and local multiplayer (the later was part of the game even before Saturn). The bot code was written by AI.
+
+Its also important to disclaim that i am not associated with KartKrew team or even the team behind Saturn, i am doing this project by my own volition.
+
+The rest of this README document is from Saturn with few additions i had to make due to the work i've being doing here
 
 ## Saturn Features (Take a look at the "Saturn Options" menu c;)
 
@@ -88,12 +95,8 @@ Also allows 64bit Windows builds to produce Crashlogs!
 Check the LUASTUFF file for more information on all the lua things Saturn has.
 
 ## Dependencies
-- SDL2 (Linux/OS X only)
-- SDL2-Mixer (Linux/OS X only)
-- libupnp (Linux/OS X only)
-- libgme (Linux/OS X only)
-- libopenmpt (Linux/OS X only)
-- libbacktrace (Linux/OS X only)
+
+See [Install the dependencies](docs/BUILDING.md#1-install-the-dependencies).
 
 ## Compiling
 
