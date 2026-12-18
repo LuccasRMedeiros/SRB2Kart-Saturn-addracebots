@@ -550,6 +550,7 @@ typedef struct player_s
 	boolean spectator;
 	UINT8 bot; // legacy SRB2 follower bot, unused by kart (see docs/RACING_BOT.md)
 	UINT8 racebot; // offline race bot (k_bot.c); never set in a netgame
+	UINT8 autopilot; // developer: CPU drives this player (playerautopilot, k_bot.c); never in a netgame
 
 	tic_t jointime; // Timer when player joins game to change skin/color
 	tic_t spectatorreentry;

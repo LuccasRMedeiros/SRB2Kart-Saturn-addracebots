@@ -426,6 +426,21 @@ static boolean PTR_NavLine(intercept_t *in)
 	return true;
 }
 
+// True when 'z' is the top of a solid 3D floor at (x,y): what K_NavSurfaceAt
+// answers when a solid block taller than a step is in the way (as opposed to
+// a floor or slope that is simply high).
+static boolean K_NavIsFOFTop(sector_t *sec, fixed_t x, fixed_t y, fixed_t z)
+{
+	ffloor_t *rover;
+
+	for (rover = sec->ffloors; rover; rover = rover->next)
+	{
+		if (K_NavSolidFOF(rover) && P_GetFFloorTopZAt(rover, x, y) == z)
+			return true;
+	}
+	return false;
+}
+
 static boolean K_NavTraceLine(fixed_t x1, fixed_t y1, fixed_t x2, fixed_t y2, boolean jump, fixed_t z1, boolean *pit, fixed_t *z2)
 {
 	navtrace.x1 = x1;
@@ -455,9 +470,23 @@ static boolean K_NavTraceLine(fixed_t x1, fixed_t y1, fixed_t x2, fixed_t y2, bo
 		return false;
 	}
 
-	// Follow slopes within the last sector.
+	// Follow slopes within the last sector. K_NavSurfaceAt answers with the
+	// height of what blocks the way when the end point is against a solid
+	// block taller than a step (MAP05: a pillar's top, 349 units above the
+	// ramp beside it, was taken as the next cell of the route and the line).
 	if (z2)
-		*z2 = K_NavSurfaceAt(R_PointInSubsector(x2, y2)->sector, x2, y2, navtrace.curz, navtrace.maxstep, NULL);
+	{
+		fixed_t zend = K_NavSurfaceAt(R_PointInSubsector(x2, y2)->sector, x2, y2, navtrace.curz, navtrace.maxstep, NULL);
+
+		if (zend > navtrace.curz + navtrace.maxstep
+			&& K_NavIsFOFTop(R_PointInSubsector(x2, y2)->sector, x2, y2, zend))
+		{
+			if (pit)
+				*pit = false;
+			return false;
+		}
+		*z2 = zend;
+	}
 
 	return true;
 }
@@ -495,8 +524,15 @@ static boolean K_NavTrace(fixed_t x1, fixed_t y1, fixed_t x2, fixed_t y2, boolea
 	// The height reached at the centre line's end, from what the side
 	// traces climbed to.
 	if (z2)
-		*z2 = K_NavSurfaceAt(R_PointInSubsector(x2, y2)->sector, x2, y2,
+	{
+		fixed_t zend = K_NavSurfaceAt(R_PointInSubsector(x2, y2)->sector, x2, y2,
 			max(za, zb), FixedMul(MAXSTEPMOVE, mapobjectscale), NULL);
+
+		if (zend > max(za, zb) + FixedMul(MAXSTEPMOVE, mapobjectscale)
+			&& K_NavIsFOFTop(R_PointInSubsector(x2, y2)->sector, x2, y2, zend)) // a solid block, not a surface
+			return false;
+		*z2 = zend;
+	}
 
 	return true;
 }
@@ -1393,9 +1429,31 @@ static void K_NavBuildFields(void)
 	INT32 n, t;
 	mobj_t *mo;
 	thinker_t *th;
+	boolean *sludge;
 
 	// Which target (gate), if any, each node belongs to.
 	navgate = Z_Malloc(numnavnodes * sizeof (INT32), PU_STATIC, NULL);
+
+	// Sludge: sectors under a friction effect (linedef 540) stickier than
+	// normal. The kart is slowed there exactly as on offroad, with no offroad
+	// special and no sound (MAP02, after checkpoint 10). A 3D floor's friction
+	// is recorded on its control sector, which K_NavSurfaceSector returns.
+	sludge = Z_Calloc(numsectors * sizeof (boolean), PU_STATIC, NULL);
+	for (th = thinkercap.next; th != &thinkercap; th = th->next)
+	{
+		friction_t *fr;
+
+		if (th->function.acp1 != (actionf_p1)T_Friction)
+			continue;
+
+		fr = (friction_t *)th;
+		if (fr->friction < ORIG_FRICTION)
+		{
+			INT32 secnum = fr->roverfriction ? fr->referrer : fr->affectee;
+			if (secnum >= 0 && (size_t)secnum < numsectors)
+				sludge[secnum] = true;
+		}
+	}
 
 	numnavtargets = 0;
 	for (n = 0; n < numnavnodes; n++)
@@ -1406,7 +1464,7 @@ static void K_NavBuildFields(void)
 
 		navgate[n] = -1;
 
-		if (s1 >= 2 && s1 <= 4)
+		if ((s1 >= 2 && s1 <= 4) || (sec && sludge[sec - sectors]))
 			navnodes[n].flags |= NAVF_OFFROAD;
 
 		if (s4 == 10)
@@ -1448,6 +1506,8 @@ static void K_NavBuildFields(void)
 			}
 		}
 	}
+
+	Z_Free(sludge);
 
 	navdist = Z_Malloc((size_t)numnavtargets * numnavnodes * sizeof (UINT32), PU_STATIC, NULL);
 
@@ -1701,7 +1761,7 @@ boolean K_BotNavGetTarget(player_t *player, fixed_t *tx, fixed_t *ty)
 	dbg_n = dbg_t = dbg_len = dbg_jumped = -1;
 	ok = K_BotNavGetTargetInternal(player, tx, ty);
 
-	if (cv_botdebug.value >= 2 && player->mo && leveltime % TICRATE == 0)
+	if ((cv_botdebug.value == 2 || cv_botdebug.value == 3) && player->mo && leveltime % TICRATE == 0)
 	{
 		UINT32 d = (dbg_n >= 0 && dbg_t >= 0) ? navdist[(size_t)dbg_t * numnavnodes + dbg_n] : NAV_INF;
 		CONS_Printf("bot %d @%d,%d sp=%d lap=%d node=%d target=%d dist=%u chain=%d jump=%d -> %s %d,%d\n",
@@ -2085,6 +2145,17 @@ boolean K_BotNavSurfaceZ(fixed_t x, fixed_t y, fixed_t *z)
 	return true;
 }
 
+boolean K_BotNavOffroadAt(fixed_t x, fixed_t y, fixed_t z)
+{
+	INT32 n;
+
+	if (!navbuilt || navfailed)
+		return false;
+
+	n = K_NavNodeAt(x, y, z);
+	return (n >= 0) && (navnodes[n].flags & NAVF_OFFROAD);
+}
+
 INT32 K_BotNavGateAt(fixed_t x, fixed_t y, fixed_t z)
 {
 	INT32 n;
@@ -2169,4 +2240,114 @@ void K_BotNavDump(const char *path)
 
 	fclose(f);
 	CONS_Printf("botnavdump: wrote %s (%d cells, %d jumps)\n", path, numnavnodes, numnavjumps);
+}
+
+
+// Developer: what the engine and the graph hold at (x,y), in map units (botnavprobe).
+void K_BotNavProbe(fixed_t x, fixed_t y)
+{
+	sector_t *sec;
+	ffloor_t *rover;
+	INT32 cx, cy, n, d;
+
+	if (!K_BotNavReady())
+	{
+		CONS_Printf("botnavprobe: no navigation grid for this map\n");
+		return;
+	}
+
+	sec = R_PointInSubsector(x, y)->sector;
+	CONS_Printf("sector %d: floor %d%s, ceiling %d%s, special %d, tag %d\n", (INT32)(sec - sectors),
+		P_GetZAt(sec->f_slope, x, y, sec->floorheight) >> FRACBITS, sec->f_slope ? " (slope)" : "",
+		P_GetZAt(sec->c_slope, x, y, sec->ceilingheight) >> FRACBITS, sec->c_slope ? " (slope)" : "",
+		sec->special, sec->tag);
+
+	for (rover = sec->ffloors; rover; rover = rover->next)
+		CONS_Printf("  3D floor (control sector %d): top %d, bottom %d, flags %x%s%s\n",
+			(INT32)(rover->master->frontsector - sectors),
+			P_GetFFloorTopZAt(rover, x, y) >> FRACBITS, P_GetFFloorBottomZAt(rover, x, y) >> FRACBITS,
+			(unsigned)rover->flags, K_NavSolidFOF(rover) ? " solid" : "", (rover->flags & FF_EXISTS) ? "" : " (does not exist)");
+
+	cx = K_NavCellIndex(x, navorgx);
+	cy = K_NavCellIndex(y, navorgy);
+	if (cx < 0 || cy < 0 || cx >= navw || cy >= navh)
+	{
+		CONS_Printf("  outside the grid\n");
+		return;
+	}
+
+	n = navindex[(size_t)cy * navw + cx];
+	if (n < 0)
+		CONS_Printf("  cell (%d,%d): no node%s\n", cx, cy, n == -2 ? " (blocked by a solid object)" : "");
+	for (; n >= 0; n = navnodes[n].nextlayer)
+	{
+		CONS_Printf("  node %d (cell %d,%d) z=%d flags=%d walldist=%d  nbr z:", n, cx, cy,
+			navnodes[n].z >> FRACBITS, navnodes[n].flags, navnodes[n].walldist);
+		for (d = 0; d < 8; d++)
+		{
+			if (navnodes[n].nbr[d] >= 0)
+				CONS_Printf(" %d", navnodes[navnodes[n].nbr[d]].z >> FRACBITS);
+			else
+				CONS_Printf(" x");
+		}
+		CONS_Printf("\n");
+	}
+}
+
+
+// Developer (botnavroute x y checkpoint): the route the graph gives from a
+// point to a checkpoint (0 = finish line), one line per node, marking jumps
+// and big height changes.
+void K_BotNavRoute(fixed_t x, fixed_t y, fixed_t z, INT32 cp)
+{
+	INT32 n, t, steps = 0, chain[NAV_LOOKAHEAD], len, i, jumped, prev;
+	UINT32 *dist;
+
+	if (!K_BotNavReady())
+	{
+		CONS_Printf("botnavroute: no navigation grid for this map\n");
+		return;
+	}
+
+	for (t = 0; t < numnavtargets && navtargetnum[t] != cp; t++)
+		;
+	if (t >= numnavtargets)
+	{
+		CONS_Printf("botnavroute: no checkpoint %d\n", cp);
+		return;
+	}
+
+	n = K_NavNodeAt(x, y, z);
+	if (n < 0)
+	{
+		CONS_Printf("botnavroute: no node at that point and height\n");
+		return;
+	}
+
+	dist = navdist + (size_t)t * numnavnodes;
+	CONS_Printf("route to %d from node %d (%d,%d,%d), dist %u\n", cp, n,
+		K_NavCellX(navnodes[n].cx) >> FRACBITS, K_NavCellY(navnodes[n].cy) >> FRACBITS, navnodes[n].z >> FRACBITS, dist[n]);
+
+	prev = n;
+	while (dist[n] != 0 && dist[n] != NAV_INF && steps < 600)
+	{
+		len = K_NavChain(n, t, chain, &jumped);
+		if (len == 0)
+			break;
+		for (i = 0; i < len; i++)
+		{
+			INT32 c = chain[i];
+			boolean isjump = (i == jumped);
+			INT32 dz = (navnodes[c].z - navnodes[prev].z) >> FRACBITS;
+
+			if (isjump || abs(dz) > 24 || steps % 8 == 0)
+				CONS_Printf("  %s node %d (%d,%d) z=%d dist=%u%s\n", isjump ? "JUMP to" : "      ", c,
+					K_NavCellX(navnodes[c].cx) >> FRACBITS, K_NavCellY(navnodes[c].cy) >> FRACBITS,
+					navnodes[c].z >> FRACBITS, dist[c], (!isjump && abs(dz) > 24) ? "  <- height change" : "");
+			prev = c;
+			steps++;
+		}
+		n = chain[len - 1];
+	}
+	CONS_Printf("  end: %d steps, node %d dist %u\n", steps, n, dist[n]);
 }

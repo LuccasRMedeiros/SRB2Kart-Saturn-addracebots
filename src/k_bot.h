@@ -21,6 +21,11 @@
 
 extern consvar_t cv_offlinebots;
 extern consvar_t cv_botdebug;
+extern consvar_t cv_botsteergain;
+extern consvar_t cv_botsteerlead;
+extern consvar_t cv_botlineslip;
+extern consvar_t cv_botsatcoast;
+extern consvar_t cv_botlatol;
 
 void K_RegisterBotCvars(void);
 
@@ -42,6 +47,10 @@ void K_UpdateRaceBots(void);
 
 // Builds the ticcmd for a race bot. Called from G_Ticker, never during
 // demo playback.
+// Developer: hands player 'slot' (0-based) to the AI, or back to the human.
+// Offline only; refused in a netgame.
+void K_SetPlayerAutopilot(INT32 slot, boolean on);
+
 void K_BuildBotTiccmd(player_t *player, ticcmd_t *cmd);
 
 #endif

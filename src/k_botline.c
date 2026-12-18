@@ -63,6 +63,9 @@
 #define LINE_LEVELS    64      // sample count is a multiple of this (coarsest level step)
 #define LINE_FINE      4       // finest level step; samples in between are interpolated
 #define LINE_TANGENT   4       // samples on each side used for the spine's direction
+#ifndef LINE_BSPLINE
+#define LINE_BSPLINE 0         // spine B-spline control spacing in samples; 0 = moving average (B-spline tested on MAP01: worse)
+#endif
 #define LINE_SMOOTHPASSES 3    // smoothing passes over the spine
 #define LINE_SMOOTHSPAN   8    // samples on each side averaged when smoothing it
 #define LINE_MAXWIDTH  1536    // widths are measured up to this
@@ -92,6 +95,11 @@
 // How much of the turning model's limit the line asks for. Below 1 because
 // momentum follows the kart's facing with a lag (K_MomentumToFacing).
 #define LINE_GRIP      0.8f
+#define LINE_STRAIGHTCURV 0.0012f // curvature (1/units) under which the line counts as straight
+
+boolean botline_straight[MAXPLAYERS];
+float botline_heading[MAXPLAYERS];
+float botline_lateral[MAXPLAYERS];
 // Speed lost per map unit when coasting: momentum keeps ORIG_FRICTION
 // (about 0.96) of itself each tic, so about 0.04 of the speed per tic,
 // whatever the speed.
@@ -260,6 +268,46 @@ static void K_LineSmoothSpine(void)
 
 	for (pass = 0; pass < LINE_SMOOTHPASSES; pass++)
 	{
+#if LINE_BSPLINE
+		if (pass == 0)
+		{
+			// Uniform cubic B-spline over control points every LINE_BSPLINE
+			// samples, each the average of the raw path around it: C2
+			// smooth, and straight where the path is.
+			INT32 nc = numline / LINE_BSPLINE, m;
+			float *cx = Z_Malloc(nc * 2 * sizeof (float), PU_STATIC, NULL);
+			float *cy = cx + nc;
+
+			for (m = 0; m < nc; m++)
+			{
+				float sx = 0.0f, sy = 0.0f;
+				for (j = -LINE_BSPLINE/2; j <= LINE_BSPLINE/2; j++)
+				{
+					sx += line[K_LineWrap(m*LINE_BSPLINE + j)].cx;
+					sy += line[K_LineWrap(m*LINE_BSPLINE + j)].cy;
+				}
+				cx[m] = sx / (LINE_BSPLINE + 1);
+				cy[m] = sy / (LINE_BSPLINE + 1);
+			}
+
+			for (k = 0; k < numline; k++)
+			{
+				INT32 m0 = k / LINE_BSPLINE;
+				float t = (float)(k % LINE_BSPLINE) / LINE_BSPLINE, t2 = t*t, t3 = t2*t;
+				float b0 = (1.0f - t)*(1.0f - t)*(1.0f - t) / 6.0f;
+				float b1 = (3.0f*t3 - 6.0f*t2 + 4.0f) / 6.0f;
+				float b2 = (-3.0f*t3 + 3.0f*t2 + 3.0f*t + 1.0f) / 6.0f;
+				float b3 = t3 / 6.0f;
+				INT32 i0 = (m0 + nc - 1) % nc, i1 = m0 % nc, i2 = (m0 + 1) % nc, i3 = (m0 + 2) % nc;
+
+				nx[k] = b0*cx[i0] + b1*cx[i1] + b2*cx[i2] + b3*cx[i3];
+				ny[k] = b0*cy[i0] + b1*cy[i1] + b2*cy[i2] + b3*cy[i3];
+			}
+			Z_Free(cx);
+		}
+		else
+			break;
+#else
 		for (k = 0; k < numline; k++)
 		{
 			float sx = 0.0f, sy = 0.0f;
@@ -271,6 +319,7 @@ static void K_LineSmoothSpine(void)
 			nx[k] = sx / (2*LINE_SMOOTHSPAN + 1);
 			ny[k] = sy / (2*LINE_SMOOTHSPAN + 1);
 		}
+#endif
 
 		for (k = 0; k < numline; k++)
 		{
@@ -280,7 +329,9 @@ static void K_LineSmoothSpine(void)
 			if (p->jump)
 				continue;
 			if (K_BotNavSurfaceZ(FLOAT_TO_FIXED(nx[k]), FLOAT_TO_FIXED(ny[k]), &z)
-				&& abs(z - p->z) <= FixedMul(MAXSTEPMOVE, mapobjectscale))
+				&& abs(z - p->z) <= FixedMul(MAXSTEPMOVE, mapobjectscale)
+				&& (K_BotNavOffroadAt(FLOAT_TO_FIXED(p->cx), FLOAT_TO_FIXED(p->cy), p->z)
+					|| !K_BotNavOffroadAt(FLOAT_TO_FIXED(nx[k]), FLOAT_TO_FIXED(ny[k]), z)))
 			{
 				p->cx = nx[k];
 				p->cy = ny[k];
@@ -779,8 +830,22 @@ static float K_LineCornerSpeed(float curv, float topspeed, float weight)
 {
 	const float a = LINE_GRIP * KART_FULLTURN * 2.0f * (float)M_PI / 65536.0f;
 	float t3 = 3.0f * topspeed;
+	float v = a * t3 / (fabsf(curv) * (t3 + weight) + a);
 
-	return a * t3 / (fabsf(curv) * (t3 + weight) + a);
+	// The travel direction turns toward the facing by at most
+	// (1 - friction) sin(angle between them) radians per tic
+	// (K_MomentumToFacing), so without drifting the kart cannot follow a
+	// curve faster than v * curv = (1 - friction) * sin(limit angle).
+	// Measured on MAP01: the turning model alone sends bots into the walls
+	// of its tight corners.
+	if (cv_botlineslip.value > 0 && fabsf(curv) > 1e-6f)
+	{
+		float vs = (cv_botlineslip.value / 100.0f) * (1.0f - (float)ORIG_FRICTION / 65536.0f) / fabsf(curv);
+		if (vs < v)
+			v = vs;
+	}
+
+	return v;
 }
 
 // Nearest sample to (x,y,z) on the right layer, searching [from, from+count).
@@ -818,6 +883,8 @@ boolean K_BotLineSteer(player_t *player, fixed_t *tx, fixed_t *ty, fixed_t *spee
 	mobj_t *mo = player->mo;
 	float x, y, dist, sc, v, look, togo, t, segx, segy, seglen, facing, linedir, diff, vt, d;
 	float topspeed, weight;
+
+	botline_straight[pnum] = false; // set again below when on the line
 	INT32 k, j, next;
 
 	if (!mo || !K_BotNavReady())
@@ -919,7 +986,33 @@ boolean K_BotLineSteer(player_t *player, fixed_t *tx, fixed_t *ty, fixed_t *spee
 	}
 	*speed = FLOAT_TO_FIXED(min(vt, 200.0f * sc));
 
-	if (cv_botdebug.value >= 2 && leveltime % TICRATE == 0)
+	// Is the line straight from here to well past the look-ahead point? Then
+	// the bot may leave the wheel alone while it is close to the line.
+	{
+		float ahead = look + 6.0f * v + 256.0f * sc, dd = -t * seglen, maxcurv = 0.0f;
+		INT32 jj;
+
+		for (jj = k; dd < ahead; jj = K_LineWrap(jj + 1))
+		{
+			if (line[jj].jump || fabsf(line[jj].curv) > maxcurv)
+				maxcurv = line[jj].jump ? 1.0f : fabsf(line[jj].curv);
+			dd += line[jj].seg;
+		}
+		botline_straight[pnum] = (maxcurv * sc < LINE_STRAIGHTCURV);
+
+		// Where the kart is against the line: the line's heading here, and
+		// the signed sideways offset from it (left positive).
+		botline_heading[pnum] = linedir;
+		botline_lateral[pnum] = (seglen > 0.0f)
+			? (segx * (y - (line[k].y + t * segy)) - segy * (x - (line[k].x + t * segx))) / seglen
+			: 0.0f;
+	}
+
+	if (cv_botdebug.value == 3)
+		CONS_Printf("botline %d idx %d off %.0f lo %.0f hi %.0f dist %.0f curv %.5f\n", (INT32)leveltime, k,
+			line[k].off, line[k].lo, line[k].hi, dist, line[k].curv);
+
+	if ((cv_botdebug.value == 2 || cv_botdebug.value == 3) && leveltime % TICRATE == 0)
 		CONS_Printf("bot %d line idx=%d/%d off=%.0f off-line=%.0f v=%.1f vt=%.1f -> steer %d,%d\n",
 			pnum, k, numline, line[k].off, dist, v, vt, *tx >> FRACBITS, *ty >> FRACBITS);
 
@@ -951,5 +1044,104 @@ void K_BotLineDump(FILE *f)
 		fprintf(f, "line %d %.1f %.1f %d %.1f %.1f %.1f %.1f %.1f %.1f %d %d %d %.4f %.4f\n", k,
 			p->x, p->y, p->z >> FRACBITS, p->cx, p->cy, p->lo, p->hi, p->off,
 			p->curv * 1e6f, p->jump, p->edgel, p->edger, p->nx, p->ny);
+	}
+}
+
+
+// ---------------------------------------------------------------------------
+// "botdebug 4": the racing line as a heat line in the world.
+// ---------------------------------------------------------------------------
+
+// The speed the line asks for at each sample, as a fraction of the reference
+// top speed: the corner limit, brought down by the braking (coasting) needed
+// to reach it, the same profile K_BotLineSteer follows.
+static float *lineheat = NULL;
+static INT32 lineheatn = 0;
+
+static void K_LineHeatBuild(void)
+{
+	float top = K_LineRefTopSpeed();
+	INT32 k, pass;
+
+	if (lineheat)
+		Z_Free(lineheat);
+	lineheat = Z_Malloc(numline * sizeof (float), PU_STATIC, NULL);
+	lineheatn = numline;
+
+	for (k = 0; k < numline; k++)
+	{
+		float lim = top;
+		if (!line[k].jump)
+		{
+			lim = min(K_LineCornerSpeed(line[k].curv, top, 5.0f), top);
+			if (line[k].crestv > 0.0f && line[k].crestv < lim)
+				lim = line[k].crestv;
+		}
+		lineheat[k] = lim;
+	}
+
+	// Braking distance: going backwards, a sample can't be faster than the
+	// next one plus what coasting loses over the distance. Twice round the
+	// lap so the wrap-around settles.
+	for (pass = 0; pass < 2; pass++)
+		for (k = numline * 2 - 1; k >= 0; k--)
+		{
+			INT32 i = K_LineWrap(k), n = K_LineWrap(k + 1);
+			float lim = lineheat[n] + LINE_COAST * line[i].seg;
+			if (!line[i].jump && lim < lineheat[i])
+				lineheat[i] = lim;
+		}
+
+	for (k = 0; k < numline; k++)
+		lineheat[k] = lineheat[k] / top;
+}
+
+void K_BotLineDrawHeat(void)
+{
+	player_t *viewer = &players[displayplayers[0]];
+	mobj_t *vmo = viewer->mo;
+	INT32 k, i, first;
+	float dist;
+
+	if (!vmo || !K_BotNavReady())
+		return;
+
+	if (!linebuilt)
+		K_BotLineBuild();
+	if (linefailed || numline < 4)
+		return;
+	if (!lineheat || lineheatn != numline)
+		K_LineHeatBuild();
+
+	k = K_LineNearest(FIXED_TO_FLOAT(vmo->x), FIXED_TO_FLOAT(vmo->y), vmo->z, 0, numline, &dist);
+	if (k < 0)
+		return;
+
+	first = k - 12;
+	for (i = 0; i < 160; i++)
+	{
+		INT32 j = K_LineWrap(first + i);
+		float r = lineheat[j];
+		UINT8 color;
+		mobj_t *dot;
+
+		if (line[j].jump)
+			color = SKINCOLOR_SAPPHIRE;
+		else if (r >= 0.95f)
+			color = SKINCOLOR_YELLOW;
+		else if (r >= 0.75f)
+			color = SKINCOLOR_GOLD;
+		else if (r >= 0.5f)
+			color = SKINCOLOR_ORANGE;
+		else
+			color = SKINCOLOR_RED;
+
+		dot = P_SpawnMobj(FLOAT_TO_FIXED(line[j].x), FLOAT_TO_FIXED(line[j].y), line[j].z + FixedMul(12*FRACUNIT, mapobjectscale), MT_THOK);
+		dot->color = color;
+		dot->colorized = true;
+		dot->scale = FixedMul(mapobjectscale, FRACUNIT/3);
+		dot->destscale = dot->scale;
+		dot->tics = 2; // gone after this tic and the next; redrawn every tic
+		dot->frame = (dot->frame & ~FF_TRANSMASK) | FF_FULLBRIGHT; // opaque, so the colors read
 	}
 }

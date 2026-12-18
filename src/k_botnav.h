@@ -70,6 +70,9 @@ fixed_t K_BotNavFreeWidth(fixed_t x, fixed_t y, fixed_t z, fixed_t ux, fixed_t u
 // *z becomes that surface's height.
 boolean K_BotNavSurfaceZ(fixed_t x, fixed_t y, fixed_t *z);
 
+// Is the surface at (x,y), nearest below height z, offroad?
+boolean K_BotNavOffroadAt(fixed_t x, fixed_t y, fixed_t z);
+
 // Gate of the grid cell at a point: checkpoint number, 0 = finish line,
 // -1 = none, -2 = off the grid.
 INT32 K_BotNavGateAt(fixed_t x, fixed_t y, fixed_t z);
@@ -81,5 +84,11 @@ boolean K_BotNavTrace(fixed_t x1, fixed_t y1, fixed_t z1, fixed_t x2, fixed_t y2
 // (format in the function), building it first if needed. For offline
 // inspection only; see docs/RACING_BOT.md §8.1.
 void K_BotNavDump(const char *path);
+
+// Developer (botnavprobe x y): prints the sector, its 3D floors and the graph nodes at a point.
+void K_BotNavProbe(fixed_t x, fixed_t y);
+
+// Developer (botnavroute x y z checkpoint): prints the graph's route from a point to a checkpoint.
+void K_BotNavRoute(fixed_t x, fixed_t y, fixed_t z, INT32 cp);
 
 #endif

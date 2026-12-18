@@ -51,6 +51,7 @@
 #include "m_cond.h" // condition sets
 #include "md5.h" // demo checksums
 #include "k_bot.h" // offline race bots
+#include "k_botline.h" // K_BotLineDrawHeat
 #include "k_director.h" // SRB2kart
 #include "k_kart.h" // SRB2kart
 #include "k_stats.h" // SRB2kart
@@ -1893,6 +1894,20 @@ void G_Ticker(boolean run)
 			// empty; replace it with the AI's ticcmd. Recorded by demos below.
 			if (players[i].racebot && K_OfflineRaceActive())
 				K_BuildBotTiccmd(&players[i], cmd);
+			else if (players[i].autopilot && !netgame)
+			{
+				UINT8 view;
+
+				K_BuildBotTiccmd(&players[i], cmd);
+
+				// Keep the local view angle in step with the AI's, so the
+				// camera follows and control returns cleanly afterwards.
+				for (view = 0; view <= splitscreen; view++)
+				{
+					if ((UINT32)displayplayers[view] == i)
+						localangle[view] = (angle_t)((UINT16)cmd->angleturn) << 16;
+				}
+			}
 		}
 	}
 
@@ -1910,6 +1925,8 @@ void G_Ticker(boolean run)
 				AM_Ticker();
 				HU_Ticker();
 			}
+			if (run && !netgame && cv_botdebug.value >= 4 && !paused)
+				K_BotLineDrawHeat();
 			break;
 
 		case GS_INTERMISSION:
@@ -2082,6 +2099,7 @@ void G_PlayerReborn(INT32 player)
 	boolean spectator;
 	INT16 bot;
 	UINT8 racebot;
+	UINT8 autopilot;
 	SINT8 pity;
 
 	// SRB2kart
@@ -2147,6 +2165,7 @@ void G_PlayerReborn(INT32 player)
 	mare = players[player].mare;
 	bot = players[player].bot;
 	racebot = players[player].racebot;
+	autopilot = players[player].autopilot;
 	pity = players[player].pity;
 
 	// SRB2kart
@@ -2259,6 +2278,7 @@ void G_PlayerReborn(INT32 player)
 	if (bot)
 		p->bot = 1; // reset to AI-controlled
 	p->racebot = racebot; // offline race bot (k_bot.c)
+	p->autopilot = autopilot; // developer autopilot (k_bot.c)
 	p->pity = pity;
 
 	// SRB2kart

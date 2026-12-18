@@ -36,4 +36,13 @@ boolean K_BotLineSteer(player_t *player, fixed_t *tx, fixed_t *ty, fixed_t *spee
 // Developer: appends the line to a botnavdump file (format in the function).
 void K_BotLineDump(FILE *f);
 
+// True when the racing line is straight ahead of the player (set by K_BotLineSteer).
+extern boolean botline_straight[MAXPLAYERS];
+extern float botline_heading[MAXPLAYERS]; // radians, of the line at the player
+extern float botline_lateral[MAXPLAYERS]; // units from the line, left positive
+
+// Developer (botdebug 4): spawns the racing line near the viewed player as short-lived markers,
+// yellow where it can be driven flat out to red where the bot must brake, blue for jumps.
+void K_BotLineDrawHeat(void);
+
 #endif

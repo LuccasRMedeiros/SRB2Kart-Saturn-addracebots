@@ -11646,6 +11646,10 @@ static void K_drawCheckpointDebugger(void)
 	if (stplyrnum != 0) // only for p1
 		return;
 
+	// Top of screen: map ID and last checkpoint passed
+	V_DrawCenteredString(BASEVIDWIDTH/2, 2, V_SNAPTOTOP|V_YELLOWMAP,
+		va("MAP%02d  Last checkpoint: %d", gamemap, stplyr->starpostnum));
+
 	if (stplyr->starpostnum >= (numstarposts - (numstarposts/2)))
 		V_DrawString(8, 184, 0, va("Checkpoint: %d / %d (Can finish)", stplyr->starpostnum, numstarposts));
 	else
@@ -11906,6 +11910,10 @@ void K_drawKartHUD(void)
 			K_drawLapStartAnim();
 	}
 
+	// Drawn before the Time Attack early-out so it is available there too
+	if (cv_kartdebugcheckpoint.value)
+		K_drawCheckpointDebugger();
+
 	if (modeattacking || freecam) // everything after here is MP and debug only
 		return;
 
@@ -11921,9 +11929,6 @@ void K_drawKartHUD(void)
 
 	if (cv_kartdebugdistribution.value)
 		K_drawDistributionDebugger();
-
-	if (cv_kartdebugcheckpoint.value)
-		K_drawCheckpointDebugger();
 
 	if (cv_kartdebugdirector.value)
 		K_DrawDirectorDebugger();

@@ -52,8 +52,20 @@ consvar_t cv_offlinebots = {"offlinebots", "0", 0, offlinebots_cons_t, NULL, 0, 
 // Developer: "events" prints race events (checkpoints, laps, finish, stalls,
 // setbacks, falls); "on" also prints each bot's navigation state once a
 // second. See docs/RACING_BOT.md §8.1.
-static CV_PossibleValue_t botdebug_cons_t[] = {{0, "Off"}, {1, "Events"}, {2, "On"}, {0, NULL}};
+static CV_PossibleValue_t botdebug_cons_t[] = {{0, "Off"}, {1, "Events"}, {2, "On"}, {3, "Trace"}, {4, "Heat"}, {0, NULL}};
 consvar_t cv_botdebug = {"botdebug", "Off", 0, botdebug_cons_t, NULL, 0, NULL, NULL, 0, 0, NULL};
+
+// Developer tuning of the steering (percent of the computed lead, and the most
+// the facing may lead the travel direction, in degrees). Not saved.
+static CV_PossibleValue_t botsteergain_cons_t[] = {{0, "MIN"}, {400, "MAX"}, {0, NULL}};
+consvar_t cv_botsteergain = {"botsteergain", "60", 0, botsteergain_cons_t, NULL, 0, NULL, NULL, 0, 0, NULL};
+static CV_PossibleValue_t botlineslip_cons_t[] = {{0, "MIN"}, {400, "MAX"}, {0, NULL}};
+consvar_t cv_botlineslip = {"botlineslip", "80", 0, botlineslip_cons_t, NULL, 0, NULL, NULL, 0, 0, NULL};
+consvar_t cv_botsatcoast = {"botsatcoast", "On", 0, CV_OnOff, NULL, 0, NULL, NULL, 0, 0, NULL};
+static CV_PossibleValue_t botlatol_cons_t[] = {{0, "MIN"}, {400, "MAX"}, {0, NULL}};
+consvar_t cv_botlatol = {"botlatol", "40", 0, botlatol_cons_t, NULL, 0, NULL, NULL, 0, 0, NULL};
+static CV_PossibleValue_t botsteerlead_cons_t[] = {{5, "MIN"}, {90, "MAX"}, {0, NULL}};
+consvar_t cv_botsteerlead = {"botsteerlead", "50", 0, botsteerlead_cons_t, NULL, 0, NULL, NULL, 0, 0, NULL};
 
 static boolean offlineraceactive = false;
 
@@ -89,6 +101,9 @@ typedef struct
 	tic_t segstart;     // leveltime when the last checkpoint or lap was passed
 	UINT16 numstalls, numsetbacks, numfalls; // per race, for the summary
 	tic_t racetics, linetics; // per race: tics racing, tics following the racing line
+	tic_t noroutetics;  // consecutive tics with neither racing line nor route
+	boolean wasbump;    // hit a wall last tic
+	UINT16 numwalls;    // per race: wall hits
 } botstate_t;
 
 static botstate_t botstate[MAXPLAYERS];
@@ -172,12 +187,104 @@ static void Command_BotNavDump_f(void)
 	K_BotNavDump(va("%s" PATHSEP "%s", srb2home, COM_Argc() > 1 ? COM_Argv(1) : "botnav.txt"));
 }
 
+void K_SetPlayerAutopilot(INT32 slot, boolean on)
+{
+	if (on)
+	{
+		K_ResetBotState(slot);
+		players[slot].autopilot = 1;
+	}
+	else
+		players[slot].autopilot = 0;
+}
+
+// Developer: lets the CPU drive a player, to watch the bots from the cockpit.
+// Usage: playerautopilot <n>   n = player number as shown in the player list
+//        (1 = first player); the same number again gives control back.
+//        playerautopilot 0     gives control back for everyone.
+static void Command_PlayerAutopilot_f(void)
+{
+	INT32 n, i;
+
+	if (netgame)
+	{
+		CONS_Alert(CONS_ERROR, "playerautopilot cannot be used in a netgame.\n");
+		return;
+	}
+
+	if (COM_Argc() != 2)
+	{
+		CONS_Printf("playerautopilot <n>: toggle CPU control of player n (1 = first player, 0 = release all)\n");
+		return;
+	}
+
+	if (gamestate != GS_LEVEL)
+	{
+		CONS_Printf("playerautopilot: start a map first\n");
+		return;
+	}
+
+	n = atoi(COM_Argv(1));
+
+	if (n == 0)
+	{
+		for (i = 0; i < MAXPLAYERS; i++)
+			players[i].autopilot = 0;
+		CONS_Printf("Autopilot off for all players.\n");
+		return;
+	}
+
+	if (n < 0 || n > MAXPLAYERS || !playeringame[n-1])
+	{
+		CONS_Alert(CONS_ERROR, "playerautopilot: no player %d.\n", n);
+		return;
+	}
+
+	i = n - 1;
+	if (players[i].racebot)
+	{
+		CONS_Printf("playerautopilot: player %d is already a CPU bot.\n", n);
+		return;
+	}
+
+	K_SetPlayerAutopilot(i, !players[i].autopilot);
+	CONS_Printf("Autopilot %s for player %d (%s).\n", players[i].autopilot ? "ON" : "OFF", n, player_names[i]);
+}
+
+static void Command_BotNavProbe_f(void)
+{
+	if (gamestate != GS_LEVEL || COM_Argc() < 3)
+	{
+		CONS_Printf("botnavprobe <x> <y>: what the engine and the bot graph hold at a map point (in a level)\n");
+		return;
+	}
+	K_BotNavProbe(atoi(COM_Argv(1)) << FRACBITS, atoi(COM_Argv(2)) << FRACBITS);
+}
+
+static void Command_BotNavRoute_f(void)
+{
+	if (gamestate != GS_LEVEL || COM_Argc() < 5)
+	{
+		CONS_Printf("botnavroute <x> <y> <z> <checkpoint>: the bot graph's route from a map point to a checkpoint (0 = finish)\n");
+		return;
+	}
+	K_BotNavRoute(atoi(COM_Argv(1)) << FRACBITS, atoi(COM_Argv(2)) << FRACBITS, atoi(COM_Argv(3)) << FRACBITS, atoi(COM_Argv(4)));
+}
+
 void K_RegisterBotCvars(void)
 {
 	CV_RegisterVar(&cv_offlinebots);
 	CV_RegisterVar(&cv_botdebug);
+	CV_RegisterVar(&cv_botsteergain);
+	CV_RegisterVar(&cv_botsteerlead);
+	CV_RegisterVar(&cv_botlineslip);
+	CV_RegisterVar(&cv_botsatcoast);
+	CV_RegisterVar(&cv_botlatol);
 	COM_AddCommand("offlinerace", Command_OfflineRace_f);
 	COM_AddCommand("botnavdump", Command_BotNavDump_f);
+	COM_AddCommand("botnavprobe", Command_BotNavProbe_f);
+	COM_AddCommand("botnavroute", Command_BotNavRoute_f);
+	COM_AddCommand("playerautopilot", Command_PlayerAutopilot_f);
 }
 
 void K_SetOfflineRace(boolean active)
@@ -268,6 +375,8 @@ void K_ClearRaceBots(void)
 
 	for (i = 0; i < MAXPLAYERS; i++)
 	{
+		players[i].autopilot = 0; // never survives into another session
+
 		if (!players[i].racebot)
 			continue;
 
@@ -339,6 +448,7 @@ void K_UpdateRaceBots(void)
 
 #define BOT_STALLTICS (3*TICRATE)
 #define BOT_SETBACK   300 // route cost, about 30 cells
+#define BOT_NOROUTETICS (3*TICRATE) // with no line and no route: out of the race
 
 static void K_BotEvent(player_t *player, const char *fmt, ...)
 {
@@ -372,7 +482,9 @@ static void K_BotResetProgress(player_t *player, botstate_t *bot)
 	bot->stallrow = 0;
 	bot->respawning = bot->afterfall = bot->finished = false;
 	bot->segstart = starttime;
-	bot->numstalls = bot->numsetbacks = bot->numfalls = 0;
+	bot->numstalls = bot->numsetbacks = bot->numfalls = bot->numwalls = 0;
+	bot->noroutetics = 0;
+	bot->wasbump = false;
 	bot->racetics = bot->linetics = 0;
 }
 
@@ -394,9 +506,9 @@ static boolean K_BotTrackProgress(player_t *player, botstate_t *bot)
 		{
 			INT32 seg = (INT32)(leveltime - bot->segstart);
 			bot->finished = true;
-			K_BotEvent(player, "finish (+%d.%ds), stalls=%d setbacks=%d falls=%d online=%d%%",
+			K_BotEvent(player, "finish (+%d.%ds), stalls=%d setbacks=%d falls=%d walls=%d online=%d%%",
 				seg / TICRATE, (seg % TICRATE) * 10 / TICRATE,
-				bot->numstalls, bot->numsetbacks, bot->numfalls,
+				bot->numstalls, bot->numsetbacks, bot->numfalls, bot->numwalls,
 				bot->racetics ? (INT32)(bot->linetics * 100 / bot->racetics) : 0);
 		}
 		return false;
@@ -513,40 +625,120 @@ static void K_BotStartReverse(player_t *player, botstate_t *bot, tic_t tics, boo
 	bot->steertimer = tics;
 }
 
-// Pure pursuit (docs/RACING_BOT.md Phase 2c): the arc from the kart to the
-// look-ahead point (tx,ty) on the racing line needs a curvature of
-// 2 sin(alpha) / distance, so a turn rate of speed times that, in radians
-// per tic. The steer is that turn rate as a fraction of what a full turn
-// gives at the current speed (K_GetKartTurnValue).
-#define BOT_PURSUITGAIN 1.2f // a little extra: momentum lags the facing
+// Steering with the kart's momentum in mind (docs/RACING_BOT.md Phase 2c).
+//
+// Turning changes the facing at once, but the kart travels along its
+// momentum, which only follows the facing through thrust against friction:
+// a first-order lag of about 1 / (1 - friction) = 25 tics. Steering by the
+// facing alone sends the kart sliding sideways into walls (measured on MAP01:
+// 45 degrees between facing and momentum for a second at a time).
+//
+// So the pursuit is done on the momentum direction. Pure pursuit says the
+// travel direction must turn at 2 v sin(e) / L (e = angle from the travel
+// direction to the look-ahead point, L its distance). The travel direction
+// turns at (facing - travel) / lag, so the facing must lead it by
+// lag * 2 v sin(e) / L, and the steer just brings the facing there. On a
+// straight, with the travel direction on the line, the lead is zero and the
+// steer is zero: the bot steers only to enter a curve, follow it, or come
+// back to the line.
+#define BOT_STEERDEAD 0.6f     // degrees of facing error ignored
+
+static boolean botsteerhold[MAXPLAYERS]; // inside the lateral tolerance last tic
 
 static INT16 K_BotPursuitSteer(player_t *player, fixed_t tx, fixed_t ty)
 {
 	mobj_t *mo = player->mo;
+	float sc = FIXED_TO_FLOAT(mo->scale);
 	float dx = FIXED_TO_FLOAT(tx - mo->x), dy = FIXED_TO_FLOAT(ty - mo->y);
 	float dist = (float)hypot(dx, dy);
 	float facing = (float)((double)mo->angle * (2.0 * M_PI / 4294967296.0));
-	float alpha = (float)remainder(atan2(dy, dx) - facing, 2.0 * M_PI);
 	float v = FIXED_TO_FLOAT(player->speed);
+	float beta = (float)atan2(dy, dx);
 	INT16 fullturn = K_GetKartTurnValue(player, KART_FULLTURN);
-	float full = fullturn * 2.0f * (float)M_PI / 65536.0f;
-	float steer;
+	float full = fullturn * 2.0f * (float)M_PI / 65536.0f; // radians per tic at full lock
+	float steer, travel, e, lag, lead, want, err, look;
 
 	if (dist < 1.0f || full <= 0.0f)
 		return 0;
 
 	// Slow (starting, after a bump): just turn toward the point, full lock
-	// at 20 degrees off, as the route steering does.
-	if (v < 10.0f * FIXED_TO_FLOAT(mo->scale))
+	// at 20 degrees off.
+	if (v < 10.0f * sc)
+	{
+		float alpha = (float)remainder(beta - facing, 2.0 * M_PI);
 		steer = alpha * (180.0f / (float)M_PI) * KART_FULLTURN / 20.0f;
-	else
-		steer = KART_FULLTURN * BOT_PURSUITGAIN * (2.0f * v * sinf(alpha) / dist) / full;
+		return (INT16)max(-(float)KART_FULLTURN, min((float)KART_FULLTURN, steer));
+	}
 
-	if (steer > KART_FULLTURN)
-		steer = KART_FULLTURN;
-	if (steer < -KART_FULLTURN)
-		steer = -KART_FULLTURN;
-	return (INT16)steer;
+	travel = (float)atan2(FIXED_TO_FLOAT(mo->momy), FIXED_TO_FLOAT(mo->momx));
+	e = (float)remainder(beta - travel, 2.0 * M_PI);
+
+	// A target right under the kart (a pinned jump sample, a route node
+	// reached) says nothing about the direction: use a minimum distance.
+	look = max(dist, 96.0f * sc + 3.0f * v);
+
+	lag = 1.0f / (1.0f - FIXED_TO_FLOAT(mo->friction)); // tics
+	lead = lag * 2.0f * v * sinf(e) / look * (cv_botsteergain.value / 100.0f); // radians
+	{
+		float maxlead = cv_botsteerlead.value * (float)M_PI / 180.0f;
+		lead = max(-maxlead, min(maxlead, lead));
+	}
+
+	// Lateral tolerance: while the line is straight ahead, the kart is within
+	// a few dozen units of it and travelling along it, leave the wheel alone.
+	// (The look-ahead bearing alone cannot tell an offset from a heading
+	// error.) Hysteresis: hold when well inside, release outside the full
+	// tolerance or 3 degrees off the line's heading.
+	{
+		INT32 pnum = (INT32)(player - players);
+		float lateral = fabsf(botline_lateral[pnum]);
+		float tol = (float)cv_botlatol.value * sc;
+		float off = fabsf((float)remainder(travel - botline_heading[pnum], 2.0 * M_PI));
+		float misalign = fabsf((float)remainder(facing - travel, 2.0 * M_PI));
+		const float deg = (float)M_PI / 180.0f;
+
+		if (tol > 0.0f && botline_straight[pnum])
+		{
+			if (botsteerhold[pnum])
+				botsteerhold[pnum] = (lateral < tol && off < 3.0f * deg && misalign < 5.0f * deg);
+			else
+				botsteerhold[pnum] = (lateral < tol * 0.5f && off < 1.0f * deg && misalign < 2.5f * deg);
+
+			if (botsteerhold[pnum])
+				return 0;
+		}
+		else
+			botsteerhold[pnum] = false;
+	}
+
+	want = travel + lead;
+	err = (float)remainder(want - facing, 2.0 * M_PI);
+
+	if (fabsf(err) < BOT_STEERDEAD * (float)M_PI / 180.0f)
+		return 0;
+
+	steer = KART_FULLTURN * err / full;
+	return (INT16)max(-(float)KART_FULLTURN, min((float)KART_FULLTURN, steer));
+}
+
+// "botdebug trace": one line per tic for the player's autopilot or else the
+// first bot, to study how the steering behaves. mode: L = racing line,
+// R = route.
+static void K_BotTrace(player_t *player, botstate_t *bot, fixed_t tx, fixed_t ty, fixed_t linespeed, char mode)
+{
+	float fdeg, mdeg, tdeg, tdist;
+
+	if (cv_botdebug.value != 3 || !(player->autopilot || !players[consoleplayer].autopilot))
+		return;
+
+	fdeg = (float)((double)player->mo->angle * 360.0 / 4294967296.0);
+	mdeg = (float)(atan2((double)player->mo->momy, (double)player->mo->momx) * 180.0 / M_PI);
+	tdeg = (float)(atan2((double)(ty - player->mo->y), (double)(tx - player->mo->x)) * 180.0 / M_PI);
+	tdist = (float)hypot(FIXED_TO_FLOAT(tx - player->mo->x), FIXED_TO_FLOAT(ty - player->mo->y));
+	CONS_Printf("bottrace %d bot %d pos %d,%d spd %.1f face %.1f mom %.1f tgt %.1f tdist %.0f steer %d vt %.1f %c\n",
+		(INT32)leveltime, (INT32)(player - players), player->mo->x >> FRACBITS, player->mo->y >> FRACBITS,
+		FIXED_TO_FLOAT(player->speed), fdeg, mdeg < 0 ? mdeg + 360.0f : mdeg, tdeg < 0 ? tdeg + 360.0f : tdeg,
+		tdist, (INT32)bot->steer, FIXED_TO_FLOAT(linespeed), mode);
 }
 
 // Phase 2c: on the racing line (k_botline.c), bots steer by pure pursuit
@@ -570,7 +762,7 @@ void K_BuildBotTiccmd(player_t *player, ticcmd_t *cmd)
 	memset(cmd, 0, sizeof (*cmd));
 	cmd->latency = 0; // G_Ticker already converted latency; 0 means no lag
 
-	if (!player->mo || player->spectator)
+	if (!player->mo || player->spectator || (player->pflags & PF_TIMEOVER))
 	{
 		cmd->angleturn = TICCMD_RECEIVED;
 		return;
@@ -591,12 +783,27 @@ void K_BuildBotTiccmd(player_t *player, ticcmd_t *cmd)
 	{
 		boolean haveroute = (bot->reversetics == 0 && K_BotNavGetTarget(player, &tx, &ty));
 
+		// Wall hits (the kart bounces off a wall), counted per race.
+		if (player->mo->eflags & MFE_JUSTBOUNCEDWALL)
+		{
+			if (!bot->wasbump)
+			{
+				bot->numwalls++;
+				K_BotEvent(player, "wall hit, speed=%d", player->speed >> FRACBITS);
+			}
+			bot->wasbump = true;
+		}
+		else
+			bot->wasbump = false;
+
 		// --- steering: follow the racing line ---
 		if (bot->reversetics == 0 && K_BotLineSteer(player, &tx, &ty, &linespeed))
 		{
 			online = true;
 			bot->steertarget = bot->steer = K_BotPursuitSteer(player, tx, ty);
 			bot->steertimer = 0;
+
+			K_BotTrace(player, bot, tx, ty, linespeed, 'L');
 		}
 		// --- steering: follow the route ---
 		else if (haveroute)
@@ -605,22 +812,40 @@ void K_BuildBotTiccmd(player_t *player, ticcmd_t *cmd)
 			// Positive = target is to the left = positive steer.
 			INT32 deg = (INT32)(R_PointToAngle2(player->mo->x, player->mo->y, tx, ty) - angle) / (INT32)ANG1;
 
-			// Full lock at 20 degrees off; proportional below that.
-			bot->steertarget = (INT16)max(-KART_FULLTURN, min(KART_FULLTURN, deg * KART_FULLTURN / 20));
-			bot->steer = bot->steertarget;
+			bot->steertarget = bot->steer = K_BotPursuitSteer(player, tx, ty);
 			bot->steertimer = 0;
+			K_BotTrace(player, bot, tx, ty, 0, 'R');
 			sharpturn = (abs(deg) > 60);
 		}
-		// --- steering: wander (no route known) ---
-		else if (bot->steertimer == 0)
+		// --- backing out: the steer was set by K_BotStartReverse ---
+		else if (bot->reversetics > 0)
 		{
-			// Average of two rolls: small corrections more often than full locks.
-			bot->steertarget = (INT16)((K_BotRange(-KART_FULLTURN, KART_FULLTURN)
-				+ K_BotRange(-KART_FULLTURN, KART_FULLTURN)) / 2);
-			bot->steertimer = (tic_t)K_BotRange(TICRATE/2, 2*TICRATE);
+			if (bot->steertimer)
+				bot->steertimer--;
 		}
+		// --- no racing line and no route: this bot cannot finish ---
+		// (No wandering: a bot that does not know where to go would only
+		// hide the problem.) Same end as a racer who will not reach the
+		// finish line before the countdown ends: it explodes. Not while the
+		// kart is being carried or is out of control, where the route is
+		// legitimately unknown for a moment.
 		else
-			bot->steertimer--;
+		{
+			bot->steertarget = bot->steer = 0;
+
+			if (player->kartstuff[k_respawn] || player->powers[pw_nocontrol]
+				|| player->kartstuff[k_spinouttimer] || player->kartstuff[k_squishedtimer])
+				bot->noroutetics = 0;
+			else if (++bot->noroutetics >= BOT_NOROUTETICS)
+			{
+				K_BotEvent(player, "no route: out of the race");
+				P_DoTimeOver(player);
+				return;
+			}
+		}
+
+		if (online || haveroute)
+			bot->noroutetics = 0;
 
 		if (bot->steer < bot->steertarget)
 			bot->steer = (INT16)min(bot->steer + KART_FULLTURN/8, bot->steertarget);
@@ -665,6 +890,14 @@ void K_BuildBotTiccmd(player_t *player, ticcmd_t *cmd)
 			bot->reversetics--;
 			cmd->buttons |= BT_BRAKE;
 			cmd->forwardmove = -MAXPLMOVE/2; // brake alone = reverse, as for humans
+		}
+		else if (cv_botsatcoast.value && abs(bot->steer) >= (KART_FULLTURN*95)/100
+			&& player->speed > 8*player->mo->scale)
+		{
+			// Full lock and still not enough: the corner is too fast for the
+			// kart's turning (its momentum cannot follow the facing any
+			// quicker). Lift off; the speed settles where less lock will do.
+			cmd->forwardmove = 0;
 		}
 		else if (online && player->speed > linespeed + 5*player->mo->scale)
 		{

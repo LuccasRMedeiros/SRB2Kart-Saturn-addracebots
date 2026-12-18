@@ -1334,6 +1334,95 @@ bots launch off the water kicker only if their line crosses it straight,
 since the line is pinned to the spine only on jump samples; and bots steer
 in the air, which turns the facing (the momentum follows it on landing).
 
+*MAP02 sludge (2026-12-18, owner's request: why do bots take the offroad
+between checkpoint 10 and the finish line?).* Tested with the new
+`playerautopilot 1` command (the CPU drives the player) and a Lua probe. The
+slow part is not offroad: `kartstuff[k_offroad]` stays 0 and `boostpower` is
+1.0, yet the kart, accelerating flat out, decays from 58 to 11 units/tic once
+its sneaker ends. The sectors (for example 29, floor JEWELFK) carry no
+special; they are tagged by **friction linedefs (type 540)** with a front
+sidedef x offset of 13 or 24 (friction below `ORIG_FRICTION`: sludge, no
+sound). 216 sectors share tag 3. The graph knew nothing about friction, so
+those cells cost the same as road. Fix (`K_NavBuildFields`): every sector
+under a friction thinker below `ORIG_FRICTION` (a 3D floor's friction goes to
+its control sector) gets `NAVF_OFFROAD`, so it costs 80 to enter and is an
+edge of the racing-line corridor. Result on MAP02, one bot alone: checkpoint
+11 to the finish line 10.4 s to 5.9 s, lap 80 s to 64 s. Still open: an
+occasional fall right after checkpoint 10 (seen in 2 of 3 runs).
+
+*Steering rework (2026-12-18, owner's request: bots steer too much on
+straights and hit the walls twice per lap on MAP01).*
+
+- **Wandering removed.** With neither racing line nor route for 3 s (and not
+  being carried, spun out or squished), the bot is out of the race:
+  `P_DoTimeOver`, the same explosion as a racer who cannot finish before the
+  countdown ends. Backing out keeps its own steer.
+- **Cause of the wall hits.** The kart travels along its momentum, which
+  follows the facing with a lag: `K_MomentumToFacing` pulls it by
+  `1 - friction` (4%) per tic, so 25 tics, and at most
+  `(1 - friction) sin(angle)` radians per tic. The old steering aimed the
+  facing at the look-ahead point, so the kart slid sideways (facing and
+  momentum 45 degrees apart for a second at a time, measured) and the corner
+  speeds assumed only the facing's turn rate. Bots do not drift.
+- **New steering (`K_BotPursuitSteer`).** Pure pursuit on the travel
+  direction: the facing leads it by `lag * 2 v sin(e) / L` (clamped), the
+  steer brings the facing there, with a 0.6 degree dead zone. On a straight
+  with the kart on the line the lead is zero, so the steer is zero. Also used
+  for the route fallback (was 40 steer per degree).
+- **Corner speed** also limited by `v <= 0.8 (1 - friction) / curvature`
+  (`K_LineCornerSpeed`), and **full lock means lift off** (the corner is too
+  fast; the speed settles where less lock will do).
+- **Tuning knobs** (developer, not saved): `botsteergain` (60),
+  `botsteerlead` (50), `botlineslip` (80, 0 = off), `botsatcoast` (On).
+  `botdebug 3` prints a `bottrace` line per tic (`L` racing line, `R` route)
+  and a `botline` line; wall hits are counted and reported at the finish.
+- **Lateral tolerance** (same day, second request: still too much steering).
+  On a stretch where the line is straight ahead (`botline_straight`: curvature
+  under 0.0012 over the look-ahead plus 256 units), the bot leaves the wheel
+  alone while it is within `botlatol` units (40) of the line and travelling
+  within 1 degree of its heading (hysteresis: released at the full tolerance
+  or 3 degrees). The first version judged this from the look-ahead bearing,
+  which cannot tell an offset from a heading error, and made the bots weave
+  and lose 12 s a lap; the line's own heading and signed offset
+  (`botline_heading`, `botline_lateral`) fixed that. The dead zone on the
+  facing error also went from 0.6 to 1.2 degrees. Steer episodes in the first
+  50 s of MAP01: 235 to 186; small corrections (under 300 of 800): 23% to 6%
+  of the tics. Cost: about 6 s a lap on MAP01 (53 s to 59 s, noisy).
+- **Results.** MAP01, one bot: 5 wall hits in 3 laps before, 0 after, same
+  lap time (50 s). MAP01, 7 bots: 7 of 7 finish (155 to 167 s), 5 wall hits
+  in 21 laps. MAP02, 7 bots: 7 of 7 finish (192 to 208 s; the 2b/2c runs had
+  about two thirds). Steer above 40 (of 800) on straight stretches: 24% of
+  the tics before, 13% after.
+
+*MAP05 and the heat line (2026-12-18, owner's request).*
+
+- **`botdebug 4`: heat line.** Draws the racing line near the viewed player
+  as small markers, yellow where it can be driven flat out, through gold and
+  orange, to red where the bot has to brake (the line's corner-speed profile
+  with the braking distance worked back from each corner, as a fraction of
+  top speed), blue for jumps. Levels 2 and 3 (state, trace) no longer print
+  at 4.
+- **Probes.** `botnavprobe x y` prints the sector, its 3D floors and the
+  graph nodes (with their neighbours' heights) at a point; `botnavroute x y z
+  checkpoint` prints the graph's route from a point to a checkpoint, marking
+  jumps and height changes.
+- **MAP05 cause.** The bot never got past checkpoint 2 (the staff ghost takes
+  14 s). The route from checkpoint 1 climbed a ramp to (2464,-608) at height
+  163 and stepped onto the top of a solid 3D-floor pillar (0 to 512) at
+  (2528,-672), a 349-unit step, then took a jump from its top that landed at
+  checkpoint 2. `K_NavTrace` ended the path with `K_NavSurfaceAt`, which
+  answers with the height of what blocks the way when the end point is
+  against a solid block taller than a step; the trace took that as the
+  surface. Now a trace that ends against a solid 3D floor's top more than a
+  step above is blocked (`K_NavIsFOFTop`). The route is now the ghost's:
+  west through the spiral, up the ramp to height 192 at (2272,-2272), east,
+  and down to checkpoint 2.
+- **Results.** MAP05, 7 bots: 7 of 7 finish (182 to 192 s), one bot alone laps
+  in 62 s. MAP01: 7 of 7 (178 to 182 s; 155 to 167 s before the lateral
+  tolerance). MAP02: 7 of 7 (203 to 222 s). MAP02's graph went from 98762 to
+  67552 cells with this change (MAP05 lost 31 cells); not checked what the
+  rest were, the race still finishes.
+
 *Not done yet.*
 
 1. **Per-bot lines (§5.2.7 step 4, §5.6).** Waiting on the owner: the
@@ -1626,3 +1715,37 @@ Add an entry per working session: date, who, what changed, what's next.
 | 2026-12-17 | 2c | MAP02 test (owner): 0 of 21 finished at first. Fixed a 32-bit overflow in grid lookups (east of x ≈ 18400 was garbage), solid 3D floors read as plateaus, deadly water not seen as a pit, and ramp launches that land higher than the take-off. Added a crest speed limit. Now 15 of 21 finish on MAP02; MAP01 still 14 of 14. Remaining MAP02 problems listed in §7, Phase 2c. Next: owner's MAP02 test; then a crest-launch jump for checkpoint 10. |
 | 2026-12-17 | 2c | Owner tested other maps: lost on MAP48 (Sky Garden), clumsy on MAP60 (Crimson Core). Confirmed the engine has no "next checkpoint" link (numbers only). Fixed map reading: zero-thickness 3D-floor roads, spawn height, gates made of non-solid 3D floors, spring panels as jumps, jumps under 3D floors, solid blocks over pits, a step margin. MAP48 now 11 of 14 finish (no route before); MAP01, MAP02, MAP60 still finish. Next: owner's tests on more maps. |
 | 2026-12-17 | 2c | MAP02 deep dive with the staff ghost (`playdemo MAP02S01 -force`): the expert launches off sneaker kickers (water after checkpoint 5, lanes after checkpoint 9). Added kicker jumps and launch-risk crests, offroad cost 80; graph checked, not raced. A wall-landing bug in the arc code is known and described in §7. Committed as work in progress (owner). Next: that fix, then MAP02 races and regressions. |
+
+## Racing line quality (MAP01 review)
+
+- `botlatol` default is 40, steering dead zone 0.6 degrees.
+- Heat line (`botdebug 4`) is drawn as small bubbles again (the paper-sprite ribbon looked glitchy in game).
+- MAP01 cp5 -> cp6: the line crossed the offroad strip beside the cp6 gate. Cause: `K_LineSmoothSpine`
+  (moving average) cut the inside of the corner into offroad cells, since it only checked that the new
+  point is on the grid. It now refuses a move onto offroad from a non-offroad point
+  (`K_BotNavOffroadAt`).
+- MAP01 bridge after cp8: the line enters the bridge diagonally and settles to the left (it is lining
+  up for the left turn at cp9). This is the optimiser's real racing line, not a lost route. A pull toward
+  the corridor middle was tried and rejected: it made MAP02 bots fall (1/7 finished), so it was removed.
+
+### B-spline spine (tested, rejected)
+
+The spine (lap path) can be smoothed with a uniform cubic B-spline instead of the moving average
+(`LINE_BSPLINE` in `k_botline.c`, control points every N samples, each the average of the raw path
+around it). Tested on MAP01 only, 7 bots, 200 s:
+
+| Spine smoothing | Finished | Wall hits |
+|---|---|---|
+| Moving average (default) | 7/7, 172-181 s | 3 |
+| B-spline, N=8 (256 units) | 1/7 | 10 |
+| B-spline, N=4 (128 units) | 0/7 | 12 |
+
+The bridge wobble after cp8 stays with the B-spline: it comes from the optimiser leaning left for
+the cp9 turn, not from the spine. The B-spline also left a kink and a gap near the cp9 gate.
+`LINE_BSPLINE` is 0 (off); the code is kept for reference.
+
+Ideas not yet tried for the bridge: ignore a corner's benefit until the line is within some distance
+of it, or smooth the final offsets along the line rather than the spine.
+
+Note: this branch's changes (autopilot, mapdbg, steering rework, lateral tolerance, heat line,
+sludge detection, MAP05 pillar fix, racing line fixes) are described in the sections above.
