@@ -5,6 +5,7 @@ GCC 14.2 and CMake 3.31. Other platforms and compilers are not covered here.
 
 Build with CMake. The Makefiles in the repository are still used by GitLab CI,
 but are not covered here.
+See [BUILD_CONSOLIDATION.md](BUILD_CONSOLIDATION.md) for the plan to remove them.
 
 Run all commands from the repository root.
 

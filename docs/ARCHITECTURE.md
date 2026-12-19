@@ -14,7 +14,9 @@ Sonic Robo Blast 2 (SRB2) and SRB2Kart. Three ideas explain most of the code:
   between tics (`r_fps.c`).
 - **Commands drive the simulation.** A player's input for one tic is a
   `ticcmd_t`. Netplay and replays transmit or store these commands, so the same
-  commands must produce the same result on every machine.
+  commands must produce the same result on every machine. Offline race bots
+  are built on this: the AI only writes `ticcmd_t`s
+  (see [Race bots](#race-bots)).
 - **Modules are a naming convention.** They are file-name prefixes with no
   enforced boundaries. They share global state (mostly declared in
   `doomstat.h`) and call each other directly.
@@ -31,6 +33,9 @@ Sonic Robo Blast 2 (SRB2) and SRB2Kart. Three ideas explain most of the code:
 | `src/win32/` | Windows resources and support code |
 | `src/android/` | Old Android port, not part of the Make build |
 | `libs/` | Bundled libraries, mostly for Windows builds |
+| `cmake/`, `assets/` | CMake modules and scripts, asset packaging |
+| `tools/` | Developer scripts (`bench.sh`) |
+| `docs/` | All documentation, including old upstream notes and the SRB2 manual |
 
 ### File-name prefixes
 
@@ -100,6 +105,7 @@ flowchart TB
 
     net <--> game
     game <--> play
+    game --> kart
     play <--> kart
 
     data --> play
@@ -131,21 +137,21 @@ the modules most likely to be affected.
 
 | Module | Depends mainly on | Used by mainly |
 |---|---|---|
-| Startup | UI, Base, Game, Software renderer | UI, Kart, Platform |
-| Network | Game, Base, UI, Playsim | UI, Kart, Playsim |
+| Startup | UI, Game, Base, Software renderer | UI, Network, Platform |
+| Network | Game, Base, UI, Platform | UI, Playsim, Kart |
 | Game | UI, Base, Playsim, Network | Playsim, UI, Network |
 | Playsim | Game, Base, Software renderer, Network | Assets, Lua bindings, Software renderer |
-| Kart | Network, Game, Playsim, Base | UI, Lua bindings, Playsim |
-| Assets | Playsim, Game, Lua VM, Base | UI, Software renderer, Lua bindings |
+| Kart | Game, Network, Playsim, Base | UI, Playsim, Lua bindings |
+| Assets | Playsim, Game, Base, Lua VM | UI, Software renderer, Playsim |
 | Lua bindings | Playsim, Kart, Lua VM, Base | Assets, Playsim, UI |
 | Lua VM | Startup, Base, Platform (one symbol each) | Lua bindings, Assets |
-| UI | Network, Game, Kart, Base | Game, Network, Startup |
-| 2D video | Software renderer, UI, Base, OpenGL renderer | UI, Kart |
-| Software renderer | Playsim, Base, Assets, Game | OpenGL renderer, Playsim, UI |
+| UI | Game, Network, 2D video, Base | Network, Game, Playsim |
+| 2D video | UI, Software renderer, Base, OpenGL renderer | UI, Lua bindings, Software renderer |
+| Software renderer | Base, Playsim, Assets, 2D video | OpenGL renderer, Playsim, UI |
 | OpenGL renderer | Software renderer, OpenGL backend, Playsim, Base | UI, Base, 2D video |
 | OpenGL backend | Platform, Base | OpenGL renderer, Platform |
-| Sound | Platform, Base, Game, Assets | UI, Playsim, Lua bindings |
-| Platform | OpenGL backend, Base, Startup, Sound | Sound, UI, Network |
+| Sound | Platform, Base, Game, Assets | Playsim, UI, Lua bindings |
+| Platform | Base, OpenGL backend, Startup, UI | UI, Network, Sound |
 | Base | Playsim, Game, Network, UI | Network, Playsim, UI |
 
 Some of these are not obvious:
@@ -187,6 +193,7 @@ single player, where the local machine is the server.
 | `i_tcp` | UDP/IP sockets (despite the name) |
 | `mserv`, `http-mserv` | Master server client |
 | `d_protocol` | `srb2kart://` links and replay download |
+| `discord`, `stun` | Discord Rich Presence, when enabled |
 
 ### Game
 
@@ -224,6 +231,9 @@ The simulated world.
 | `k_kart` | Driving, drifting, items, positions, battle rules and the kart HUD |
 | `k_director` | Automatic spectator camera target |
 | `k_stats` | Player statistics |
+| `k_bot` | Offline race bots: player slots, console commands, building each bot's `ticcmd_t` |
+| `k_botnav` | Bot pathfinding: a grid graph of each map and routes to every checkpoint |
+| `k_botline` | Bot racing line, speed profile and obstacle avoidance |
 
 ### Assets
 
@@ -249,7 +259,7 @@ The simulated world.
 | `lua_hudlib`, `lua_hudlib_drawlist` | HUD drawing |
 | `lua_glib`, `lua_udatalib` | Global variable and userdata field access |
 
-Saturn's additions to the Lua API are listed in [LUASTUFF.md](../LUASTUFF.md).
+Saturn's additions to the Lua API are listed in [LUASTUFF.md](LUASTUFF.md).
 
 ### Lua VM
 
@@ -322,8 +332,8 @@ The rest of the game reaches the platform through the `i_*.h` headers.
 | File, in `sdl/` | Responsibility |
 |---|---|
 | `i_main` | Process entry point |
-| `i_system` | Input events, timers, files, shutdown, crash reports |
-| `i_video` | Window and renderer selection |
+| `i_system` | Joystick and console input, timers, files, shutdown, crash reports |
+| `i_video` | Window, renderer selection, keyboard, mouse and controller events |
 | `ogl_sdl` | OpenGL context and buffer swap |
 | `mixer_sound` | Sound and music playback |
 | `i_threads` | Threads and mutexes |
@@ -346,7 +356,7 @@ The rest of the game reaches the platform through the `i_*.h` headers.
 | `m_perfstats` | Performance overlay |
 | `m_queue`, `m_aatree`, `qs22j` | Queue, balanced tree, sorting |
 | `md5`, `lzf`, `string` | Checksums, compression, string helpers |
-| `b_bot` | Leftover from SRB2. Bots are not a feature of this game |
+| `b_bot` | Follower bot left over from SRB2, not used. The race bots are `k_bot*` ([Kart](#kart)) |
 
 ## 4. Runtime flow
 
@@ -395,18 +405,36 @@ D_SRB2Loop
 │   ├── HUD, menu, console
 │   └── I_FinishUpdate                present the frame
 ├── S_UpdateSounds
-├── LUA_Step                          Lua garbage collection
+├── LUA_Step                          clears the Lua stack if something was left on it
 └── sleep until the frame cap allows the next iteration
 ```
 
 ### Path of an input
 
-1. SDL reports an event and `sdl/i_system.c` queues it with `D_PostEvent`.
+1. SDL reports an event and `sdl/i_video.c` (`I_GetEvent`) queues it with
+   `D_PostEvent`. Joystick polling is in `sdl/i_system.c`.
 2. `D_ProcessEvents` offers it to the menu and console, then to `G_Responder`.
 3. `G_BuildTiccmd` turns the control state into a `ticcmd_t`.
 4. The network module assigns the command to a tic and shares it.
 5. `G_Ticker` copies it to the player.
 6. `P_PlayerThink` and `K_KartPlayerThink` act on it.
+
+### Race bots
+
+Race bots exist only in offline games. They are players without a network
+node, and the AI takes the place of steps 1 to 4 above.
+
+| When | Call | From |
+|---|---|---|
+| Startup | `K_RegisterBotCvars` | `d_netcmd.c` |
+| Starting from the Multiplayer menu | `K_SetOfflineRace` | `m_menu.c` |
+| Map change, before `G_InitNew` | `K_UpdateRaceBots` adds or removes bots | `d_netcmd.c` |
+| Level setup | `K_BotNavReset` | `p_setup.c` |
+| Every tic | `K_BuildBotTiccmd` replaces the copied command of bot (and autopilot) players | `G_Ticker`, `g_game.c` |
+| Leaving the game | `K_ClearRaceBots` | `d_clisrv.c` |
+
+The design, the algorithms and the developer commands are in
+[RACING_BOT.md](RACING_BOT.md).
 
 ## 5. Making changes
 
@@ -425,6 +453,7 @@ D_SRB2Loop
 | Something visual in the world | Both `r_*` and `hardware/hw_*` |
 | A function or field for addons | The matching `lua_*lib.c` |
 | A new source file | `OBJS` in `src/Makefile`, and `src/CMakeLists.txt` |
+| Race bots | `k_bot.c`, `k_botnav.c`, `k_botline.c`; read [RACING_BOT.md](RACING_BOT.md) first |
 
 ### Rules that keep netplay and replays working
 
@@ -438,6 +467,15 @@ D_SRB2Loop
   outside the ticcmd are sent as NetXCmds (`RegisterNetXCmd`, `SendNetXCmd`).
 - New fields in synchronized structures must be saved and loaded in `p_saveg.c`,
   in the same order.
+
+### Rules for race bots
+
+- Online play must not change. Bot code in shared files is gated by
+  `K_OfflineRaceActive()` or `player_t.racebot`, or cannot fire for a human
+  player ([RACING_BOT.md §2](RACING_BOT.md#2-the-hard-rule-online-is-untouched)).
+- The AI never calls `P_Random*` and only reads the world.
+- The simulation never branches on `racebot`, which replays don't store.
+- Bots have no network node: code that indexes `playernode[]` must skip them.
 
 ## 6. Third-party libraries
 
@@ -489,7 +527,7 @@ These are compiled as part of the game and need no installation.
 
 | Library | When it is used | Purpose |
 |---|---|---|
-| Discord RPC | Windows by default, elsewhere with `HAVE_DISCORDRPC=1` | Rich presence |
+| Discord RPC | Make: Windows by default, elsewhere with `HAVE_DISCORDRPC=1`. CMake: off by default | Rich presence |
 | MiniUPnP | 32-bit Windows by default | Router port forwarding |
 | Dr. MinGW | 32-bit Windows | Crash reports, in place of libbacktrace |
 | GNU gettext | With `GETTEXT=1` | Translations |
@@ -504,13 +542,16 @@ the system's packages.
 | Tool | Purpose |
 |---|---|
 | GCC | C compiler, also generates header dependencies |
-| GNU Make | Build system |
+| CMake | Build system described in [BUILDING.md](BUILDING.md) |
+| GNU Make | Run by CMake; also runs the Makefiles that GitLab CI uses |
 | GNU binutils | Linker, and `objcopy` to separate debug symbols |
-| pkg-config | Locates libraries |
-| `sdl2-config`, `libpng-config`, `curl-config` | Compiler flags, installed with the development packages |
-| POSIX shell | Runs `comptime.sh` |
+
+The Makefiles also need pkg-config, `sdl2-config`, `libpng-config`,
+`curl-config` and a POSIX shell (for `comptime.sh`).
 
 ### Optional
+
+Variables such as `CC=clang` or `USEASAN=1` are for the Makefiles.
 
 | Tool | Purpose | How it is enabled |
 |---|---|---|
@@ -524,7 +565,6 @@ the system's packages.
 | msgfmt | Compiles translations | `GETTEXT=1` |
 | appimagetool | Linux packaging | `APPIMAGE=1` |
 | Doxygen | API reference from source comments | `Doxyfile` |
-| CMake | Alternative build system | `CMakeLists.txt` |
 | GitLab CI | Automated builds | `.gitlab-ci.yml` |
 
 The repository also contains older configurations for Travis CI, AppVeyor,

@@ -1,8 +1,8 @@
 # Racing bots and Offline mode
 
 This document plans adding computer-controlled race opponents ("race bots") to
-SRB2Kart Saturn. They can only be played in a new local game mode called
-**Offline**. The document records what we want to build, why each decision was
+SRB2Kart Saturn. They can only be played offline, in the existing
+**Multiplayer → Offline** mode. The document records what we want to build, why each decision was
 made, and how the pieces fit into the engine. Anyone working on this feature,
 human or agent, should read it first and keep it up to date. See
 [§11 Progress log](#11-progress-log) and [§10 Decision log](#10-decision-log).
@@ -18,6 +18,9 @@ human or agent, should read it first and keep it up to date. See
 - **Technical design** is the engine integration, determinism, keeping online
   unchanged, and code structure. It can be decided while the work is done.
   Record each decision in the decision log with its reason.
+
+For the pathfinding, racing line and steering algorithms as they are now, see
+[§5.7](#57-algorithms-in-use). §7 is the history of how they got there.
 
 For general engine background, see [ARCHITECTURE.md](ARCHITECTURE.md). Line
 numbers in this document refer to commit `157462531` and will drift. Search for
@@ -47,6 +50,9 @@ the named function when a number no longer matches.
   netgame replays, server behavior and client behavior must stay identical. See
   [§2](#2-the-hard-rule-online-is-untouched).
 - No bots in Time Attack. Records, ghosts and staff replays stay human-only.
+  **Known gap:** the developer command `playerautopilot` ([§8.1](#81-running-a-race-with-bots-developer-commands))
+  only refuses netgames, so from reading the code it could drive a Time Attack
+  run. Not tested, not fixed.
 - **Proposal (owner to confirm):** no bots in Battle for the first version. The
   technical design should not prevent them.
 - **Proposal (owner to confirm):** no Grand Prix or cups for the first version;
@@ -85,6 +91,11 @@ Anything that fits neither category needs a decision-log entry before it is
 merged.
 
 Verification is listed in [§8](#8-testing-and-verification).
+
+**One change outside these categories:** the cvar `kartdebugcheckpoint` was
+renamed to `mapdbg`, and the checkpoint debug display now also shows the map
+and last checkpoint, including in Time Attack (`d_netcmd.c`, `k_kart.c`). It
+is a developer display, off by default.
 
 ---
 
@@ -206,8 +217,8 @@ checking `playeringame` alone is not enough. The bot count is capped at
 2. `playernode[n] = UINT8_MAX;` and raise `doomcom->numslots` if needed.
 3. Set the name in `player_names[n]` (the skin's real name), the skin with
    `SetPlayerSkinByNum(n, skin)` (which also sets `kartspeed` and
-   `kartweight`), and `skincolor` (the skin's preferred color, avoiding the
-   human's color).
+   `kartweight`), and `skincolor` (the skin's preferred color, or green if it has none; the
+   human's color is not considered).
 4. `players[n].racebot = 1;` and store the per-bot AI parameters.
 
 **When: `Got_Mapcmd` (`d_netcmd.c`), right before `G_InitNew`.**
@@ -229,8 +240,8 @@ network protocol enum. Bots only exist on a non-networked, server-only machine,
 so a direct function call is enough and protocol files stay untouched.
 
 **`G_PlayerReborn` (`g_game.c:2133`)** memsets the player and restores selected
-fields. `racebot` and the AI parameters must be saved and restored there, the
-same way `bot` is today.
+fields. `racebot` and `autopilot` are saved and restored there, the same way `bot` is.
+The AI state lives in `botstate` in `k_bot.c`, so it needs nothing here.
 
 **Removal.** `CL_RemovePlayer` (`d_clisrv.c:3279`) is already safe for nodeless
 slots: it touches node bookkeeping only when `playernode != UINT8_MAX`.
@@ -319,11 +330,11 @@ These are the places where a nodeless player or a bot would misbehave today.
 |---|---|---|---|---|
 | G1 | `PingUpdate`, `d_clisrv.c:6497-6516` | Reads `nettics[playernode[i]]` with no guard. `playernode = 255` reads past `nettics[MAXNETNODES]`, which can produce a ping or TICQUEUE kick. This runs on offline servers too. | **Done:** skips `players[i].racebot`. The test is on `racebot`, not `playernode`, because online clients can have other players with no node. | Offline-gated |
 | G2 | `Got_KickCmd`, `I_Ban` | Out-of-bounds index for nodeless players | **Done:** a `racebot` target is removed with `CL_RemovePlayer` and the handler returns | Offline-gated |
-| G3 | Vote wait, `y_inter.c:1446-1460` | The server waits for every in-game player to vote. Bots never vote, so the vote waits for the timer. | Bots cast a vote right after the vote screen starts (random, from the private PRNG) | Offline-gated |
+| G3 | Vote wait, `y_inter.c:1446-1460` | The server waits for every in-game player to vote. Bots never vote, so the vote waits for the timer. | **To do (Phase 4):** bots cast a vote right after the vote screen starts (random, from the private PRNG) | Offline-gated |
 | G4 | `G_PlayerFinishLevel`, `g_game.c:2027-2036` | `kartstats.matchesplayed++` drives extra emblems and unlock condition sets | **Not applied.** The owner decided Offline races keep everything the game allows today ([§6.3](#63-records-unlocks-and-stats)). Kept here so it is not re-proposed. | none |
 | G5 | `K_StatRound`, `k_stats.c:64` | Wins and podiums are counted when there are 2 or more players, so races against bots count | **Not applied**, for the same reason as G4 | none |
 | G6 | `K_CheckSpectateStatus`, `k_kart.c:7508` | Going from fewer than 2 players to 2 or more after `introtime` triggers the 3-second "challenger" map reset | Bots exist before the level loads ([§4.2](#42-bot-player-slots)), so this should not trigger. Verify. | none, verify |
-| G7 | Netvars (`cv_kartspeed`, `cv_numlaps`/`cv_basenumlaps`, `cv_kartfrantic`, `cv_kartencore`, `cv_advancemap`, ...) | Values chosen in the Offline menu would carry over into a later hosted game | Snapshot when entering Offline, restore when leaving | Offline-gated |
+| G7 | Netvars (`cv_kartspeed`, `cv_numlaps`/`cv_basenumlaps`, `cv_kartfrantic`, `cv_kartencore`, `cv_advancemap`, ...) | Values chosen in the Offline menu would carry over into a later hosted game | **To do (Phase 4):** snapshot when entering Offline, restore when leaving | Offline-gated |
 | G8 | `SplitScreen_OnChange`, `r_main.c:244` | Changing the split count mid-session sets `multiplayer = splitscreen`, which turns a one-player Offline session into single player. It also adds or removes local players while bots hold slots. | To do: decide whether to block the change during an Offline session or keep `multiplayer = true`. Bot slots are already protected by top-down allocation. | Offline-gated |
 
 The search for these was thorough but not exhaustive. Add newly found cases to
@@ -692,6 +703,92 @@ race, fixed per character, ...).
 
 ---
 
+### 5.7 Algorithms in use
+
+This describes the code as of 2026-12-18. Distances are in map units before
+`mapobjectscale`, speeds in units per tic.
+
+#### 5.7.1 Pathfinding (`k_botnav.c`)
+
+The course is turned into a grid graph once per map, and routes are solved
+ahead of time. It is Dijkstra over the grid, not A*.
+
+1. **Grid.** Square cells of 64 units. A cell holds one node per drivable
+   surface, so a bridge and the road under it are separate nodes.
+2. **Flood fill** (breadth-first) from the player starts, over 8 neighbours.
+   A move exists if two parallel `P_PathTraverse` traces, one at each side of
+   the kart, both pass (walls, steps, headroom, solid midtextures, death pits).
+3. **Jump edges** for gaps, following a ballistic arc: across pits (up to 96
+   cells), off springs, and off crests that rise at least 8 units (up to 128
+   cells).
+4. **Margins.** A second breadth-first pass gives each node its distance in
+   cells from walls and pit edges.
+5. **Costs** to enter a cell: 10 straight or 14 diagonal; +20/12/6/3 near
+   walls; +80/40/20 near pit edges; +80 offroad or sludge; +200 on a crest
+   that launches into a pit. A jump edge has its own cost.
+6. **Distance fields.** One backwards Dijkstra (binary heap) per checkpoint
+   and one for the finish line. A search may enter another checkpoint's gate
+   but not pass through it, which gives the track its direction.
+7. **Following the route** (used when the bot is off the racing line). Walk up
+   to 10 cells downhill in the target's field, then aim at the farthest of them
+   reachable in a straight line.
+
+#### 5.7.2 Racing line and curves (`k_botline.c`)
+
+Built once per map, on the first bot tic, and shared by all bots.
+
+1. **Lap path.** Walk the distance fields through every checkpoint in order and
+   keep one closed lap of cell centres.
+2. **Spine.** Resample that path every 32 units and smooth it with a moving
+   average (3 passes, 8 samples each side).
+3. **Corridor.** Along the normal at each sample, measure the free width left
+   and right, and subtract margins for walls, pits and offroad.
+4. **Optimisation.** Each sample slides along its normal to lower the time to
+   drive the corners around it, plus a penalty on curvature squared. Each
+   move is a golden-section search; samples are visited one at a time
+   (Gauss-Seidel order), from coarse (64 samples apart) to fine (4 apart).
+5. **Offset smoothing.** Two passes of Taubin smoothing, which removes jitter
+   without shrinking apexes.
+6. **Curve tracing.** The samples between the optimised ones are placed on
+   cubic Bezier segments. Each handle is a third of the chord, along the
+   direction between the neighbouring points.
+7. **Gate check.** If the line misses a checkpoint gate, that stretch is pinned
+   to the spine and the optimisation is repeated (up to 4 rounds).
+8. **Curvature and speed.** Curvature κ is the Menger curvature (the circle
+   through three samples), 12 samples each side. The corner speed is the lower
+   of what the kart's turn rate allows (`K_GetKartTurnValue`, grip 0.8) and
+   `0.8 × (1 − friction) / κ`, the limit of how fast momentum can follow the
+   facing. Crests before a turn add the limit `√(g / κv)`, κv being the
+   vertical curvature.
+
+#### 5.7.3 Aligning with the line (`k_botline.c`, `k_bot.c`)
+
+Every tic, for each bot:
+
+1. **Find the nearest sample** on the bot's height layer. Join the line within
+   256 units and 60 degrees of its direction; leave it beyond 448 units or 100
+   degrees (hysteresis).
+2. **Pick the aim point**, `128 + 6v` units ahead along the line.
+3. **Rejoin.** Far to the side on a straight stretch, move the aim point
+   farther ahead (2 units per unit of sideways error, at most 1600), so the
+   kart returns at a shallow angle.
+4. **Avoid.** If solid things or remembered wall hits block the line ahead,
+   shift the aim point sideways (`K_LineAvoid`).
+5. **Steer** by pure pursuit on the direction of travel, not the facing
+   (`K_BotPursuitSteer`). With `e` the angle from the momentum to the aim
+   point, `L` its distance and `lag = 1 / (1 − friction)`, the facing leads
+   the momentum by `lag × 2v × sin(e) / L`, times `botsteergain` (60%), at
+   most `botsteerlead` (50 degrees). Below 10 units/tic it just turns toward
+   the point.
+6. **Damping.** On a straight and close to the line (`botlatol`), the wheel is
+   left alone. Facing errors under 0.6 degrees are ignored, and the steer
+   changes by at most an eighth of full lock per tic.
+7. **Throttle.** The target speed is the lowest of (corner speed + 0.04 ×
+   distance) over the next 1600 units. Coast above it, brake when more than 5
+   over, and lift off at full lock.
+
+---
+
 ## 6. Offline mode user experience
 
 > **Proposal, game design.** The menu contents, option ranges, defaults, pause
@@ -872,7 +969,7 @@ engine change is one behavior-neutral call to `K_BotNavReset()` in
 | Driveable move | `K_NavTrace`: two parallel `P_PathTraverse` traces, one on each side at the kart's radius, must both pass. Blocked by: one-sided or `ML_IMPASSIBLE` lines; a step up taller than `MAXSTEPMOVE` (doubled in section 1 = 13 sectors, zero in section 1 = 12, as in `P_TryMove`); headroom below the kart's height; solid midtextures (Effect 4, same rule as `P_LineOpening`, e.g. rope fences); entering a death pit (section 1 = 6, 7, 8). |
 | 3D floors | `K_NavSurfaceAt`: a kart at height z drives on the highest solid surface it can reach (the sector floor, or the top of a solid 3D floor no more than a step above z). A bridge over a pit is road; only the pit floor is a pit. The ceiling is the sector ceiling or the bottom of the lowest solid 3D floor above. Each node stores the height of its surface. |
 | Solid scenery | Cells within (object radius + kart radius) of a solid, non-moving object are blocked. On MAP01 this blocked nothing; it is kept because other maps have solid scenery. |
-| Jumps over pits | Pits are blocked; gaps are crossed only by *jump edges*: from a pit-edge cell, straight across (8 directions, up to 16 cells) to the first non-pit cell, if no wall is in between, the landing is lower than the take-off, and the gap is shorter than a kart flies while falling that height at about 30 units/tic (`gravity` × `mapobjectscale`). |
+| Jumps over pits | Pits are blocked; gaps are crossed only by *jump edges*: from a pit-edge cell, straight across (8 directions, up to 16 cells at first, 96 now) to the first non-pit cell, if no wall is in between, the landing is lower than the take-off, and the gap is shorter than a kart flies while falling that height at about 30 units/tic (`gravity` × `mapobjectscale`). |
 | Costs | 10 straight, 14 diagonal; +20/+12/+6/+3 to enter a cell 0/1/2/3 cells from a wall or pit edge (was +20 next to a wall only, see step 5); +80/+40/+20 for cells 0/1/2 cells from a pit edge; +40 per jump. No terrain costs (owner's scope). |
 | Targets | Gates are "Starpost Activator" sectors (section 4 = 1), numbered by the starpost inside them (same lookup as the engine), plus finish-line sectors (section 4 = 10). Starposts without an activator fall back to the cell they stand in. All 75 stock race maps have activator sectors. |
 | Distance fields | One backwards Dijkstra per target (`K_NavDijkstra`). **One-way gates:** the search may enter another gate's cells but not leave that gate, except for the gate just before the target in lap order (the finish line for checkpoint 1, the last checkpoint for the finish). This gives the track direction: going backwards would mean crossing other gates. |
@@ -1150,21 +1247,21 @@ edge of the track**; for now bots only need to avoid offroad, and the
 per-bot spread (§5.6) waits. The radius rule in §5.6 cannot work as written
 (see the note there), so it needs an owner decision before step 4 is built.
 
-*What was built.* New module `src/k_botline.c` / `k_botline.h`, added to
-CMake and the Makefile. Everything is AI-side; no shared engine code
+*What was built* (the first version; [§5.7](#57-algorithms-in-use) has the current
+one). New module `src/k_botline.c` / `k_botline.h`, added to CMake and the Makefile. Everything is AI-side; no shared engine code
 changed.
 
 | Piece | How it works |
 |---|---|
-| Offroad in the graph (`k_botnav.c`) | Nodes on offroad surfaces (section 1 = 2, 3, 4; for 3D floors, the control sector, as `K_CheckOffroadCollide` reads it) get `NAVF_OFFROAD` and cost +30 to enter. Routes, and so the fallback steering, cross offroad only where there is no other way. |
+| Offroad in the graph (`k_botnav.c`) | Nodes on offroad surfaces (section 1 = 2, 3, 4; for 3D floors, the control sector, as `K_CheckOffroadCollide` reads it) get `NAVF_OFFROAD` and cost +30 to enter (now +80). Routes, and so the fallback steering, cross offroad only where there is no other way. |
 | Lap path | `K_BotNavLapPath`: from a player start, follow every target's distance field in lap order (skipping targets with no route) to the finish line, then record the next full lap, finish to finish. A closed loop of cell centres through every gate. |
 | Spine | The lap path resampled every 32 units (the count is a multiple of 64), then smoothed (3 passes, moving average over ±8 samples; a point moves only if it stays on the grid, on the same surface). |
 | Corridor | At each sample, the free width to the left and right along the normal, walked across the grid (`K_BotNavFreeWidth`): walls, steps and pits block, offroad is an edge unless the spine itself is on offroad. Margins: 24 units from walls, 80 from pit edges, 8 from offroad. Each bound is the tightest one within ±4 samples (the grid makes edges jagged). On the inside of a spine curve, the offset stays within 0.8 times its radius (beyond that, neighbouring samples would cross). Jumps and 3 samples around them stay on the spine. |
-| Line | Each offset moves, within its range, to where the time to drive the three corners around it is lowest, at the speed each corner allows (the model below, for a middle-stats kart), plus a curvature penalty (`LINE_CURVCOST` × κ² × length). Golden-section search per sample, Gauss-Seidel order, coarse to fine: samples 64 apart (2048 units) down to 4 apart (128 units). The samples in between are placed on a Catmull-Rom spline. |
+| Line | Each offset moves, within its range, to where the time to drive the three corners around it is lowest, at the speed each corner allows (the model below, for a middle-stats kart), plus a curvature penalty (`LINE_CURVCOST` × κ² × length). Golden-section search per sample, Gauss-Seidel order, coarse to fine: samples 64 apart (2048 units) down to 4 apart (128 units). The samples in between are placed on a Catmull-Rom spline (now cubic Bezier). |
 | Gate check | The line must still enter every gate the spine enters (with a little slack), or laps would not count. A missed gate pins that stretch to the spine and the line is rebuilt. On MAP01 no gate is missed. |
 | Corner speed | `K_GetKartTurnValue` scales a full turn by (3T − v) / (3T + weight), T = top speed. A curve of curvature κ needs v·κ radians per tic, so v_max = 3·g·A·T / (κ·(3T + w) + g·A), with A = 800 × 2π / 65536 and grip g = 0.8 (momentum lags the facing, `K_MomentumToFacing`). κ is measured over ±12 samples (±384 units, about the look-ahead at speed): a kart following by pure pursuit cuts anything tighter. |
 | Target speed | Per bot, per tic, from its own stats: the lowest of (v_max of each sample up to 1600 units ahead + 0.04 × distance to it). 0.04 per unit is what coasting loses: momentum keeps about 0.96 of itself per tic (`ORIG_FRICTION`), measured in game. |
-| Following (`k_bot.c`) | Pure pursuit: the look-ahead point is 128 + 6·v units along the line; steer = full turn × gain 1.2 × (2·v·sin α / distance) / (turn rate of a full turn now). Below 10 units/tic, plain proportional steering (full lock at 20 degrees). Throttle: accelerate; coast when more than 1 unit/tic over the target; brake when more than 5 over. |
+| Following (`k_bot.c`) | Pure pursuit: the look-ahead point is 128 + 6·v units along the line; steer = full turn × gain 1.2 × (2·v·sin α / distance) / (turn rate of a full turn now). (Replaced by the 2026-12-18 steering rework below.) Below 10 units/tic, plain proportional steering (full lock at 20 degrees). Throttle: accelerate; coast when more than 1 unit/tic over the target; brake when more than 5 over. |
 | Joining and leaving | A bot is placed on the line by the nearest sample near last tic's (or anywhere after a respawn), on its layer (the kart within 96 below to 400 above the line's surface, so the bridge and the road under it are told apart). It joins within 256 units and 60 degrees of the line's direction, and leaves beyond 448 units or 100 degrees. Off the line, it steers by the Phase 2b route, which leads back. Stall recovery and backing out are unchanged. |
 | Developer | The build prints one summary line (see §8.1). `botdebug on` adds a line per bot per second while on the line. The finish event reports the share of the race spent on the line. `botnavdump` also writes the line. |
 
@@ -1314,20 +1411,19 @@ was checked, on MAP02):
    angle from the rise; gravity 0.8). If the kart comes down on ground at
    least 3 cells on, a jump edge is added; if it comes down in a pit, the
    crest is marked `NAVF_LAUNCHRISK` and costs +200 to enter. Springs now use
-   the same arc code. Flights are scanned up to 64 cells. The flood and the
+   the same arc code. Flights are scanned up to 64 cells (now 128). The flood and the
    kicker scan alternate until no new cells appear. On MAP02 this gives the
    expert's straight jump over the water ((13656, 2424..2936) to
    (17304, -1000)), a jump from the south-lane bump at x 408 onto the
    sneaker strip at x -1704, and 29 launch-risk cells.
 2. **Offroad cost 80** (was 30), as the owner suggested: bots took the
    offroad path to the finish line on MAP02.
-3. **Known bug, not fixed yet:** a flight that meets a floor far above the
+3. **Bug, since fixed:** a flight that meets a floor far above the
    kart (the 3000-high outer walls) is taken as a landing; for example jumps
-   "land" at height 3000 near (1400, -5576). Fix: in `K_NavArc`, if the
-   surface found is more than a step above the flight height, return -1 (a
-   wall) instead of landing.
+   "land" at height 3000 near (1400, -5576). `K_NavArc` now returns -1 (a wall) when the
+   surface found is more than a step above the flight height.
 
-*Next steps for MAP02:* fix the bug above, race MAP02 and compare with the
+*Next steps for MAP02, as planned then (later races are reported below):* fix the bug above, race MAP02 and compare with the
 baseline (14 of 21), check the offroad change, then re-check MAP01, MAP48
 and MAP60 for regressions. Also still open: stalls after checkpoint 6;
 bots launch off the water kicker only if their line crosses it straight,
@@ -1379,13 +1475,13 @@ straights and hit the walls twice per lap on MAP01).*
 - **Lateral tolerance** (same day, second request: still too much steering).
   On a stretch where the line is straight ahead (`botline_straight`: curvature
   under 0.0012 over the look-ahead plus 256 units), the bot leaves the wheel
-  alone while it is within `botlatol` units (40) of the line and travelling
-  within 1 degree of its heading (hysteresis: released at the full tolerance
-  or 3 degrees). The first version judged this from the look-ahead bearing,
+  alone near the line. It engages within half of `botlatol` (40 units),
+  travelling within 1 degree of the line's heading, with facing and travel
+  within 2.5 degrees; it releases at the full tolerance, 3 and 5 degrees. The first version judged this from the look-ahead bearing,
   which cannot tell an offset from a heading error, and made the bots weave
   and lose 12 s a lap; the line's own heading and signed offset
   (`botline_heading`, `botline_lateral`) fixed that. The dead zone on the
-  facing error also went from 0.6 to 1.2 degrees. Steer episodes in the first
+  facing error was tried at 1.2 degrees; it is 0.6 now. Steer episodes in the first
   50 s of MAP01: 235 to 186; small corrections (under 300 of 800): 23% to 6%
   of the tics. Cost: about 6 s a lap on MAP01 (53 s to 59 s, noisy).
 - **Results.** MAP01, one bot: 5 wall hits in 3 laps before, 0 after, same
@@ -1429,8 +1525,8 @@ straights and hit the walls twice per lap on MAP01).*
    radius rule cannot work as written (see §5.6). All bots follow the same
    line; they still differ by stats, items, collisions and when they leave
    the line.
-2. **Other maps.** MAP01 and MAP02 were tested (MAP02 above). Sprint
-   maps were not considered: the lap path assumes a circuit.
+2. **Other maps.** MAP01, MAP02, MAP05, MAP48 and MAP60 finish at least in
+   part (above); MAP03 does not. Sprint maps were not considered: the lap path assumes a circuit.
 3. **Two "blocked steps" on MAP01**, both on the narrow ramp and bridge
    stretch after checkpoint 8 (samples near (3068, −7350) and
    (2723, −6903)). The line is pinned to the spine there and bots pass
@@ -1441,8 +1537,8 @@ straights and hit the walls twice per lap on MAP01).*
    speed takes seconds (the approach to top speed has a time constant of
    about 80 tics). The line optimisation counts each corner's speed but
    not the time spent accelerating out of it.
-5. **Tuning constants were not swept in game:** grip 0.8, pursuit gain
-   1.2, look-ahead 128 + 6·v, curvature penalty 1000, margins.
+5. **Tuning constants were not swept in game:** grip 0.8, steering gain 60%,
+   look-ahead 128 + 6·v, curvature penalty 1000, margins.
 
 **Phase 5: optional line refinements.**
 - Improve the line with waypoints, staff ghosts or the player's replays where
@@ -1476,7 +1572,11 @@ each bot to the console.
 |---|---|
 | `offlinebots <0-15>` | How many bots fill the grid. Default 0 (no bots, Offline plays exactly as before). **Not saved**: set it again every time the game starts. Capped at 15 minus your extra splitscreen players. Read when a map starts, so a change during a race takes effect at the next map. Bots only join the Race gametype; with Battle the count is ignored. |
 | `offlinerace <map>` | **Temporary.** Starts an offline Race on `<map>` (a map code such as `MAP01`, or a map name). Only works from the title screen; if a game is running, use `exitgame` first. Refuses maps that are not race maps. It is the same as Multiplayer → Offline → Race → Start, which also works for starting a race with bots. |
-| `botdebug off` / `events` / `on` | `events` prints a line each time a bot passes a checkpoint, completes a lap, finishes, stalls, has a setback or falls (see below). `on` prints the events plus one navigation line per bot every second; with many bots that is hard to read, so use `offlinebots 1` when following one bot. |
+| `botdebug off` / `events` / `on` / `trace` / `heat` | `events` prints a line each time a bot passes a checkpoint, completes a lap, finishes, stalls, has a setback or falls (see below). `on` prints the events plus one navigation line per bot every second; with many bots that is hard to read, so use `offlinebots 1` when following one bot. `trace` (3) prints steering lines every tic; `heat` (4) draws the line's speed profile in the world. |
+| `playerautopilot <n>` | Lets the AI drive player `n` (1 is the first player); the same number again gives control back, `0` releases everyone. Refused in netgames. It does not check for Time Attack (see §1). |
+| `botnavprobe <x> <y>` | Prints the sector, 3D floors, nearby linedefs and graph nodes at a point. |
+| `botnavroute <x> <y> <z> <checkpoint>` | Prints the graph's route from a point to a checkpoint. |
+| `botsteergain` (60), `botsteerlead` (50), `botlineslip` (80), `botsatcoast` (On), `botlatol` (40) | Steering and speed tuning ([§5.7.3](#573-aligning-with-the-line-k_botlinec-k_botc)). Not saved. |
 | `view <slot or name>` | Existing engine command: moves your camera to another player. Bots fill player slots from the top, so the first bot is slot `15`, the next `14`, and so on (slot numbers start at 0). A bot can also be picked by the start of its name, which is its character's name. `view` with your own slot number (`0` when playing alone) returns the camera to you. |
 | `botnavdump [file]` | Writes the current map's navigation grid to a text file in the game's home folder (default `botnav.txt`): every cell with its height, gate and distance to each target, plus the jumps, then the racing line (`linehdr`/`line` records: each sample's position, spine, bounds, offset, curvature, edges and normal). The formats are described above `K_BotNavDump` in `k_botnav.c` and `K_BotLineDump` in `k_botline.c`. Used to draw the grid and the line as an image when something looks wrong. |
 | `map MAP01` | Restarts the race, or changes map, keeping the bots and applying a new `offlinebots` value. |
@@ -1495,10 +1595,12 @@ checkpoint passed, laps completed, then the event:
 |---|---|
 | `checkpoint N (+T s)` | Passed checkpoint N, T seconds after the previous checkpoint or lap. Unusually long sections show where a bot was slowed even without stalling. |
 | `lap N done (+T s)` | Crossed the finish line, N laps completed |
-| `finish (+T s), stalls=… setbacks=… falls=… online=…%` | Finished the race, with that race's counts and the share of the race spent following the racing line |
+| `finish (+T s), stalls=… setbacks=… falls=… walls=… online=…%` | Finished the race, with that race's counts and the share of the race spent following the racing line |
 | `stall #N in a row, target=… node=… best=… now=… speed=…` | 3 s free to drive without getting closer to its target along the route. `best` is the closest it got, `now` where it is (route cost, see `dist` below). The bot then backs out; `#N` counts stalls with no progress in between. |
 | `setback, target=… dist A -> B` | Its route distance jumped from A up to B (more than 300) without a fall, for example knocked back or driving the wrong way |
 | `fall (respawn)` | Fell into a pit; Lakitu carries it back to the last checkpoint. The position is where it fell. |
+| `wall hit, speed=N` | Bounced off a wall |
+| `no route: out of the race` | 3 s with neither racing line nor route; the bot is timed out |
 
 To see where bots lose time, list the stalls and falls
 (`grep -E 'botev.*(stall|fall)' run.log`) and look for positions that
@@ -1522,7 +1624,7 @@ bot 15 @2464,-8096 sp=7 lap=0 node=40213 target=8 dist=1520 chain=10 jump=-1 -> 
 | `dist` | Route cost from its cell to the target (10 per straight cell); `4294967295` means no route |
 | `chain` | Number of route cells looked ahead |
 | `jump` | Position in that chain where a jump starts; `-1` means no jump ahead |
-| `-> steer x,y` | The point the bot is steering at. `none` means it has no route and wanders (Phase 2 behavior). |
+| `-> steer x,y` | The point the bot is steering at. `none` means it has no route (after 3 s with no racing line either, it is out of the race). |
 
 Up to three more lines starting with `jump` list the next jumps (take-off →
 landing) on the rest of its route.
@@ -1684,6 +1786,8 @@ the decision log.
 | 2026-12-17 | Checkpoint order stays "lowest allowed starpost number with a route"; no ordering from waypoints | The engine has no "next checkpoint" link: the waypoint list is in spawn order and starpost numbers alone decide the order (§7, Phase 2c, other maps) |
 | 2026-12-17 | Spring panels get jump edges from a ballistic model of `K_DoPogoSpring`; non-solid 3D floors can be gates; solid blocks over pits are walls; graph steps keep a quarter-step margin | MAP48 and MAP60 (§7, Phase 2c, other maps) |
 | 2026-12-17 | Kicker launches are jump edges (or launch-risk crests); offroad cost 80 | MAP02: the expert's line launches off sneaker kickers; bots avoided them and fell. Offroad: owner's suggestion. Not yet validated in races. |
+| 2026-12-18 | No wandering: a bot with no line and no route for 3 s is timed out | Wandering only hid the problem |
+| 2026-12-18 | **Owner:** the course minimap is not used as a navigation guide | A 100x100 hand-drawn picture is unreliable |
 | 2026-12-16 | Per-bot AI state is kept in `k_bot.c`, not `player_t` | It is not simulation state. Keeping it out of `player_t` avoids touching netsave, demos and `G_PlayerReborn`. |
 
 ---
@@ -1715,6 +1819,7 @@ Add an entry per working session: date, who, what changed, what's next.
 | 2026-12-17 | 2c | MAP02 test (owner): 0 of 21 finished at first. Fixed a 32-bit overflow in grid lookups (east of x ≈ 18400 was garbage), solid 3D floors read as plateaus, deadly water not seen as a pit, and ramp launches that land higher than the take-off. Added a crest speed limit. Now 15 of 21 finish on MAP02; MAP01 still 14 of 14. Remaining MAP02 problems listed in §7, Phase 2c. Next: owner's MAP02 test; then a crest-launch jump for checkpoint 10. |
 | 2026-12-17 | 2c | Owner tested other maps: lost on MAP48 (Sky Garden), clumsy on MAP60 (Crimson Core). Confirmed the engine has no "next checkpoint" link (numbers only). Fixed map reading: zero-thickness 3D-floor roads, spawn height, gates made of non-solid 3D floors, spring panels as jumps, jumps under 3D floors, solid blocks over pits, a step margin. MAP48 now 11 of 14 finish (no route before); MAP01, MAP02, MAP60 still finish. Next: owner's tests on more maps. |
 | 2026-12-17 | 2c | MAP02 deep dive with the staff ghost (`playdemo MAP02S01 -force`): the expert launches off sneaker kickers (water after checkpoint 5, lanes after checkpoint 9). Added kicker jumps and launch-risk crests, offroad cost 80; graph checked, not raced. A wall-landing bug in the arc code is known and described in §7. Committed as work in progress (owner). Next: that fix, then MAP02 races and regressions. |
+| 2026-12-18 | 2c | Arc wall-landing bug fixed; sludge treated as offroad; `playerautopilot`; steering rework and lateral hold; no more wandering; heat line and route probes; MAP05 fix; offset smoothing, Bezier fill-in, MAP01 bridge and MAP03 wall leaks; dynamic avoidance; rejoin line; minimap mask tried and removed. Details in §7 and the sections after §11. MAP03 is still incomplete. |
 
 ## Racing line quality (MAP01 review)
 
@@ -1747,10 +1852,10 @@ the cp9 turn, not from the spine. The B-spline also left a kink and a gap near t
 ### Offset smoothing (2026-12-18)
 
 The jitter came from the optimiser moving each control sample (every 4th) on its own, not from the
-spine. `K_LineSmoothOffsets` (`LINE_OFFSMOOTH`, 8 passes, 0 = off) now low-pass filters the optimised
+spine. `K_LineSmoothOffsets` (`LINE_OFFSMOOTH`, 8 passes then and 2 now, 0 = off) now low-pass filters the optimised
 offsets along the line with Taubin smoothing (a shrinking step then a slightly larger inflating one,
 so apexes keep their size), clamped to the corridor bounds, pinned samples fixed, before the
-Catmull-Rom fill-in. MAP01, 7 bots: 7/7 finished (171-183 s), 3 wall hits in the first 5 s plus 3
+Catmull-Rom fill-in (now Bezier, below). MAP01, 7 bots: 7/7 finished (171-183 s), 3 wall hits in the first 5 s plus 3
 over the race. Not yet compared with a steer-episode count against the old line.
 
 ### MAP01 bridge "L" (2026-12-18): fence textures were placed at the kart's height
@@ -1850,4 +1955,5 @@ better). MAP01, 3 bots, 3 laps: off 162-165 s, no wall hits; 5: 171-174 s
 with a wall hit each; 2: 166-174 s, 1 wall hit on two bots. So gentler
 steering costs lap time and a few wall hits on MAP01 so far (runs are not
 deterministic; only one race per setting). Open question for the owner:
-keep it at 2, or default to Off.
+keep it at 2, or remove it? It has no runtime switch
+(`LINE_REJOIN` in `k_botline.c`), so turning it off means changing the code.

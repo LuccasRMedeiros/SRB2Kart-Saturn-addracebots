@@ -16,6 +16,7 @@ Mainly for use in visual-only addons like secondcolor.
 ## hud.setVoteBackground(name)
 
 Changes vote background texture prefix (game looks for PREFIX + "W" or "C" (depends on resolution) + FRAME\_NUMBER).
+The prefix must be exactly 4 characters. Call with `nil` to restore the default.
 
 ## hud.add(fn, "vote") and hud.add(fn, "intermission")
 
@@ -26,7 +27,9 @@ exist.
 ## x, y = hud.getOffsets(item)
 
 Returns the values of the given HUD item's `xoffset`/`yoffset` cvars.
-Available for any HUD item with offset cvars.
+Available items: `item`, `time`, `gametypeinfo`, `countdown`, `speedometer`, `position`, `minirankings`,
+`startcountdown`, `check`, `minimap`, `wanted`, `statdisplay` and `inputdisplay`. `check` only has a Y offset,
+so its X is always 0.
 
 ## patch = v.cachePatchRotated(name, rollangle)
 Like v.cachePatch, it caches a new patch with the corresponding name. Unlike v.cachePatch, however,
@@ -41,6 +44,7 @@ Available for `item`, `gametypeinfo` and `minimap`.
 
 Returns the patch and colormap to use for the given HUD item. Colorization is based on the user's settings.
 Available for `item` and `itemmul`.
+The colormap is `nil` when HUD colorization is off (for `item`, also when item box colorization is off).
 Extra arguments for some items:
 ### item
 * `small`: true for small item box, false for big item box.
@@ -120,7 +124,7 @@ v.interpLatch(false)
 ```
 When using a custom string drawer, enable this mode to avoid interpolation artifacting when the string changes.
 
-## mobj.spritexscale, mobj.spriteyscale, mobj.spritexoffset, mobj.spriteyoffset, mobj.rollangle, mobj.sloperoll, mobj.rollmodel fields
+## mobj.spritexscale, mobj.spriteyscale, mobj.spritexoffset, mobj.spriteyoffset, mobj.rollangle, mobj.sloperoll fields
 
 Same fields as in SRB2 2.2
 
@@ -167,6 +171,9 @@ like P_CheckSight so don't use it for anything gameplay-related.
 
 Add optional `damager` argument (should be `mobj_t`), which causes hurt sound also play for damager
 if `karthitemdialog` option is enabled
+
+**Known bug:** the Lua function reads `damager` from the first argument (`source`), so the separate
+sound for the damager never plays when called from Lua.
 
 ## K_PlayHitEmSound(mobj, victim)
 
