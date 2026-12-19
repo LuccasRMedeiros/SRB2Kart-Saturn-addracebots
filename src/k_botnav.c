@@ -75,7 +75,6 @@
 #define NAVF_WALL    1 // a move out of this cell is blocked (wall, ledge or pit)
 #define NAVF_PITEDGE 2 // a move out of this cell would enter a death pit
 #define NAVF_OFFROAD 4 // the surface is offroad (section 1 = 2, 3, 4)
-#define NAVF_OFFCOURSE 16 // outside what the course minimap draws (also flagged NAVF_OFFROAD)
 #define NAVF_LAUNCHRISK 8 // a fast kart leaving this crest comes down in a pit
 
 #define COST_STRAIGHT 10
@@ -93,7 +92,6 @@ static const UINT32 costpit[PIT_MARGIN] = { 80, 40, 20 }; // by distance from th
 // the edge of the track). Routes still cross offroad where there is no other
 // way, but don't take it as a shortcut.
 #define COST_OFFROAD  80
-#define COST_OFFCOURSE 220 // extra cost to enter a cell outside the minimap's course (on top of COST_OFFROAD)
 #define COST_LAUNCHRISK 200 // extra cost to enter a NAVF_LAUNCHRISK crest
 
 // A node is one drivable surface in one grid cell. A cell can hold several
@@ -151,76 +149,6 @@ static struct
 // ---------------------------------------------------------------------------
 // Geometry tests
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Course minimap (MAPxxR): the map author draws the course there, so it is a
-// guide to where the track is, and above all where it is not: fenced parks,
-// scenery and shortcuts the geometry alone lets a kart reach (MAP03's park
-// behind an iron fence and a closed gate that is no line in the map).
-// It is a 100x100 picture, about 250 units a pixel on a big map, so it is
-// used as a soft mask, never as geometry: cells outside it cost a lot and
-// are the edge of the racing line's corridor, but are not forbidden (a hard
-// mask cut MAP02's and MAP48's jumps, whose landings sit at the picture's
-// edge). Without a picture, nothing is masked.
-// ---------------------------------------------------------------------------
-
-static UINT8 *navmm = NULL;
-static INT32 navmmw, navmmh;
-
-static void K_NavMinimapFree(void)
-{
-	if (navmm)
-		Z_Free(navmm);
-	navmm = NULL;
-}
-
-static void K_NavMinimapBuild(void)
-{
-	patch_t *pic = minimapinfo.minimap_pic;
-	INT32 x, y;
-
-	K_NavMinimapFree();
-
-	if (!cv_botminimap.value || !pic || pic->width <= 0 || pic->height <= 0 || !pic->columns || !minimapinfo.zoom)
-		return;
-
-	navmmw = pic->width;
-	navmmh = pic->height;
-	navmm = Z_Calloc((size_t)navmmw * navmmh, PU_STATIC, NULL);
-
-	for (x = 0; x < navmmw; x++)
-	{
-		const column_t *col = (const column_t *)((const UINT8 *)pic->columns + pic->columnofs[x]);
-
-		while (col->topdelta != 0xff)
-		{
-			for (y = 0; y < col->length; y++)
-				if (col->topdelta + y < navmmh)
-					navmm[(size_t)(col->topdelta + y) * navmmw + x] = 1;
-			col = (const column_t *)((const UINT8 *)col + col->length + 4);
-		}
-	}
-}
-
-// Is this map point on what the minimap draws? (true when there is no mask)
-static boolean K_NavMinimapOK(fixed_t x, fixed_t y)
-{
-	double u, v;
-	INT32 iu, iv;
-
-	if (!navmm)
-		return true;
-
-	// The HUD's own transform (K_drawKartMinimapIcon), without encore's mirror.
-	u = navmmw / 2.0 + ((double)(x >> FRACBITS) * minimapinfo.zoom - minimapinfo.offs_x) / FRACUNIT;
-	v = navmmh / 2.0 - ((double)(y >> FRACBITS) * minimapinfo.zoom - minimapinfo.offs_y) / FRACUNIT;
-	iu = (INT32)(u < 0.0 ? -1 : u);
-	iv = (INT32)(v < 0.0 ? -1 : v);
-
-	if (iu < 0 || iv < 0 || iu >= navmmw || iv >= navmmh)
-		return false;
-	return navmm[(size_t)iv * navmmw + iu] != 0;
-}
 
 static boolean K_NavIsPit(sector_t *sec)
 {
@@ -1390,8 +1318,6 @@ static UINT32 K_NavEnterCost(INT32 node, INT32 dir)
 		cost += costpit[navnodes[node].pitdist];
 	if (navnodes[node].flags & NAVF_OFFROAD)
 		cost += COST_OFFROAD;
-	if (navnodes[node].flags & NAVF_OFFCOURSE)
-		cost += COST_OFFCOURSE;
 	if (navnodes[node].flags & NAVF_LAUNCHRISK)
 		cost += COST_LAUNCHRISK;
 
@@ -1575,9 +1501,6 @@ static void K_NavBuildFields(void)
 		if ((s1 >= 2 && s1 <= 4) || (sec && sludge[sec - sectors]))
 			navnodes[n].flags |= NAVF_OFFROAD;
 
-		if (!K_NavMinimapOK(K_NavCellX(navnodes[n].cx), K_NavCellY(navnodes[n].cy)))
-			navnodes[n].flags |= NAVF_OFFROAD | NAVF_OFFCOURSE;
-
 		if (s4 == 10)
 			navgate[n] = 0;
 		else if (s4 == 1)
@@ -1663,7 +1586,6 @@ void K_BotNavReset(void)
 	NAVFREE(navgate);
 	NAVFREE(heapd);
 	NAVFREE(heapn);
-	K_NavMinimapFree();
 
 	heapsize = heapmax = 0;
 	numnavnodes = numnavtargets = 0;
@@ -1722,7 +1644,6 @@ static void K_BotNavBuild(void)
 	for (i = 0; i < navw * navh; i++)
 		navindex[i] = -1;
 
-	K_NavMinimapBuild();
 	K_NavBlockSolidThings();
 	K_NavFlood();
 	K_NavMargins(NAVF_PITEDGE, true, PIT_MARGIN);
@@ -2321,9 +2242,6 @@ void K_BotNavDump(const char *path)
 	}
 
 	fprintf(f, "grid %d %d %d %d %d\n", navw, navh, navorgx >> FRACBITS, navorgy >> FRACBITS, navcell >> FRACBITS);
-	fprintf(f, "minimap %d %d %d %d %d %d %d %d %d\n", minimapinfo.minimap_pic ? minimapinfo.minimap_pic->width : 0,
-		minimapinfo.minimap_pic ? minimapinfo.minimap_pic->height : 0, minimapinfo.min_x, minimapinfo.max_x,
-		minimapinfo.min_y, minimapinfo.max_y, minimapinfo.zoom, minimapinfo.offs_x, minimapinfo.offs_y);
 	fprintf(f, "targets %d", numnavtargets);
 	for (t = 0; t < numnavtargets; t++)
 		fprintf(f, " %d", navtargetnum[t]);

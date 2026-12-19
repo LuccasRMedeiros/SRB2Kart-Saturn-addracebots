@@ -1789,31 +1789,20 @@ over the race. Not yet compared with a steer-episode count against the old line.
   the old graph "connected" it with a fake 288-unit step up a cliff at (1312,-9000). The real
   connection needs long ramp jumps or steep roads that the graph does not model.
 
-### The course minimap as a guide (2026-12-18, owner's idea)
+### The course minimap as a guide: tried and removed (2026-12-18)
 
-- **What it is:** `MAPxxR`, a 100x100 patch the author draws; the HUD places it with
-  `minimapinfo` (zoom, offsets; about 256 units a pixel on MAP03, strokes about 5 pixels wide).
-  It draws the street loop and leaves out what is not course. On MAP03 it excludes the park
-  inside the loop, which is behind an iron fence made of a midtexture/FOF that the bot graph does
-  not see: the old route and racing line ran through the park and bots hit the fence at about
-  (6320, 260) before checkpoint 5.
-- **Use (`K_NavMinimapBuild`, `K_NavMinimapOK`, `cv_botminimap`, default On):** a soft mask.
-  Nodes whose cell centre is outside the drawn course get `NAVF_OFFCOURSE | NAVF_OFFROAD`: cost
-  +80 +220 to enter, and the edge of the racing line's corridor, but not forbidden. A hard mask
-  was tried first: MAP03 improved, but MAP02 and MAP48 lost their jumps (landings sit at the
-  picture's edge) and had no lap path. No picture (`MAPxxR` missing): nothing is masked.
-  `botnavdump` writes a `minimap` record (size, bounds, zoom, offsets) to draw the overlay.
-- **Results (3 bots each):** MAP01 3/3 (164-167 s), MAP02 3/3 (217-221 s, but 15 setbacks a bot;
-  was 5-6), MAP05 3/3, MAP48 3/3. MAP03: all bots pass checkpoints 1-7 in about 60 s with no
-  stalls (before: stuck at the fence before checkpoint 5), then lose the route at the gap in the
-  bottom straight after checkpoint 7 (x 900-2700, y -9500, about 1800 units across).
-- **Next on MAP03:** that gap needs a ramp jump in the graph (the staff ghost flies it).
-
-Ideas not yet tried for the bridge: ignore a corner's benefit until the line is within some distance
-of it, or smooth the final offsets along the line rather than the spine.
-
-Note: this branch's changes (autopilot, mapdbg, steering rework, lateral tolerance, heat line,
-sludge detection, MAP05 pillar fix, racing line fixes) are described in the sections above.
+The `MAPxxR` picture was tried as a soft mask on the nav grid (cells outside
+the drawn course cost more and bounded the line's corridor). The owner judged
+it unreliable (it is a 100x100 picture, about 250 units a pixel, drawn by the
+author for the HUD, not geometry), and all of it was removed: the mask, the
+`botminimap` cvar and the `minimap` record of `botnavdump`. Consequence: MAP03's
+park behind an iron fence (no line in the map data) is no longer kept out by
+the graph, and MAP03 is stuck there again (3 bots: dozens of wall hits and
+stalls around (6320,260)-(6450,390) from checkpoint 4 on). The wall-hit memory
+of the dynamic avoidance below does not fix it: the fence is long and the
+bots keep rubbing along it. Open problem: find what makes that fence solid
+(it is not a line in the data read so far), or teach the avoidance to treat
+a stretch with many hits as a wall to route around.
 
 ### Dynamic avoidance (2026-12-18, owner's request)
 

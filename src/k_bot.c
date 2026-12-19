@@ -53,8 +53,6 @@ consvar_t cv_offlinebots = {"offlinebots", "0", 0, offlinebots_cons_t, NULL, 0, 
 // setbacks, falls); "on" also prints each bot's navigation state once a
 // second. See docs/RACING_BOT.md §8.1.
 static CV_PossibleValue_t botdebug_cons_t[] = {{0, "Off"}, {1, "Events"}, {2, "On"}, {3, "Trace"}, {4, "Heat"}, {0, NULL}};
-static CV_PossibleValue_t botminimap_cons_t[] = {{0, "Off"}, {1, "On"}, {0, NULL}};
-consvar_t cv_botminimap = {"botminimap", "On", 0, botminimap_cons_t, NULL, 0, NULL, NULL, 0, 0, NULL};
 consvar_t cv_botdebug = {"botdebug", "Off", 0, botdebug_cons_t, NULL, 0, NULL, NULL, 0, 0, NULL};
 
 // Developer tuning of the steering (percent of the computed lead, and the most
@@ -277,7 +275,6 @@ void K_RegisterBotCvars(void)
 {
 	CV_RegisterVar(&cv_offlinebots);
 	CV_RegisterVar(&cv_botdebug);
-	CV_RegisterVar(&cv_botminimap);
 	CV_RegisterVar(&cv_botsteergain);
 	CV_RegisterVar(&cv_botsteerlead);
 	CV_RegisterVar(&cv_botlineslip);

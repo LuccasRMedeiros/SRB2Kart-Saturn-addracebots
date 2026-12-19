@@ -21,7 +21,6 @@
 
 extern consvar_t cv_offlinebots;
 extern consvar_t cv_botdebug;
-extern consvar_t cv_botminimap; // restrict the navigation grid to what the course minimap draws
 extern consvar_t cv_botsteergain;
 extern consvar_t cv_botsteerlead;
 extern consvar_t cv_botlineslip;
