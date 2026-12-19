@@ -33,6 +33,10 @@ void K_BotLineResetPlayer(INT32 playernum);
 // then steers by the route (K_BotNavGetTarget), which leads back to it.
 boolean K_BotLineSteer(player_t *player, fixed_t *tx, fixed_t *ty, fixed_t *speed);
 
+// A bot hit a wall: remembers the spot just ahead of it as blocked, so the
+// bots steer around it from then on (dynamic avoidance).
+void K_BotLineNoteHit(player_t *player);
+
 // Developer: appends the line to a botnavdump file (format in the function).
 void K_BotLineDump(FILE *f);
 

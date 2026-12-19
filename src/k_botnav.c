@@ -60,7 +60,8 @@
 #define NAV_INF       UINT32_MAX
 #define NAV_LOOKAHEAD 10 // cells followed downhill when picking a steer point
 #define NAV_SEARCH    3  // ring radius searched when the bot is off the grid
-#define NAV_MAXJUMP   16 // longest jump scanned across a pit, in cells
+#define NAV_TRACEEXT  (FRACUNIT/2) // side traces extend this share of the kart's radius past both ends
+#define NAV_MAXJUMP   96 // longest jump scanned across a pit, in cells
 // Launch speeds assumed for jumps, in units/tic (scaled by mapobjectscale):
 // about 70% of a middle-stats kart's top speed, and about 80% of it with a
 // sneaker's +50% (K_GetSneakerBoostSpeed at normal game speed).
@@ -68,12 +69,13 @@
 #define NAV_BOOSTJUMPSPEED 52
 #define NAV_BOOSTBACK      8    // cells before a take-off searched for a boost panel
 #define NAV_CLIMBSAFETY    0.9  // share of a ramp arc's height a landing may use
-#define NAV_MAXARC         64   // longest spring or kicker flight scanned, in cells
+#define NAV_MAXARC         128  // longest spring or kicker flight scanned, in cells
 #define NAV_KICKRISE       8    // rise over the last cell that makes a kicker (units)
 
 #define NAVF_WALL    1 // a move out of this cell is blocked (wall, ledge or pit)
 #define NAVF_PITEDGE 2 // a move out of this cell would enter a death pit
 #define NAVF_OFFROAD 4 // the surface is offroad (section 1 = 2, 3, 4)
+#define NAVF_OFFCOURSE 16 // outside what the course minimap draws (also flagged NAVF_OFFROAD)
 #define NAVF_LAUNCHRISK 8 // a fast kart leaving this crest comes down in a pit
 
 #define COST_STRAIGHT 10
@@ -91,6 +93,7 @@ static const UINT32 costpit[PIT_MARGIN] = { 80, 40, 20 }; // by distance from th
 // the edge of the track). Routes still cross offroad where there is no other
 // way, but don't take it as a shortcut.
 #define COST_OFFROAD  80
+#define COST_OFFCOURSE 220 // extra cost to enter a cell outside the minimap's course (on top of COST_OFFROAD)
 #define COST_LAUNCHRISK 200 // extra cost to enter a NAVF_LAUNCHRISK crest
 
 // A node is one drivable surface in one grid cell. A cell can hold several
@@ -148,6 +151,76 @@ static struct
 // ---------------------------------------------------------------------------
 // Geometry tests
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Course minimap (MAPxxR): the map author draws the course there, so it is a
+// guide to where the track is, and above all where it is not: fenced parks,
+// scenery and shortcuts the geometry alone lets a kart reach (MAP03's park
+// behind an iron fence and a closed gate that is no line in the map).
+// It is a 100x100 picture, about 250 units a pixel on a big map, so it is
+// used as a soft mask, never as geometry: cells outside it cost a lot and
+// are the edge of the racing line's corridor, but are not forbidden (a hard
+// mask cut MAP02's and MAP48's jumps, whose landings sit at the picture's
+// edge). Without a picture, nothing is masked.
+// ---------------------------------------------------------------------------
+
+static UINT8 *navmm = NULL;
+static INT32 navmmw, navmmh;
+
+static void K_NavMinimapFree(void)
+{
+	if (navmm)
+		Z_Free(navmm);
+	navmm = NULL;
+}
+
+static void K_NavMinimapBuild(void)
+{
+	patch_t *pic = minimapinfo.minimap_pic;
+	INT32 x, y;
+
+	K_NavMinimapFree();
+
+	if (!cv_botminimap.value || !pic || pic->width <= 0 || pic->height <= 0 || !pic->columns || !minimapinfo.zoom)
+		return;
+
+	navmmw = pic->width;
+	navmmh = pic->height;
+	navmm = Z_Calloc((size_t)navmmw * navmmh, PU_STATIC, NULL);
+
+	for (x = 0; x < navmmw; x++)
+	{
+		const column_t *col = (const column_t *)((const UINT8 *)pic->columns + pic->columnofs[x]);
+
+		while (col->topdelta != 0xff)
+		{
+			for (y = 0; y < col->length; y++)
+				if (col->topdelta + y < navmmh)
+					navmm[(size_t)(col->topdelta + y) * navmmw + x] = 1;
+			col = (const column_t *)((const UINT8 *)col + col->length + 4);
+		}
+	}
+}
+
+// Is this map point on what the minimap draws? (true when there is no mask)
+static boolean K_NavMinimapOK(fixed_t x, fixed_t y)
+{
+	double u, v;
+	INT32 iu, iv;
+
+	if (!navmm)
+		return true;
+
+	// The HUD's own transform (K_drawKartMinimapIcon), without encore's mirror.
+	u = navmmw / 2.0 + ((double)(x >> FRACBITS) * minimapinfo.zoom - minimapinfo.offs_x) / FRACUNIT;
+	v = navmmh / 2.0 - ((double)(y >> FRACBITS) * minimapinfo.zoom - minimapinfo.offs_y) / FRACUNIT;
+	iu = (INT32)(u < 0.0 ? -1 : u);
+	iv = (INT32)(v < 0.0 ? -1 : v);
+
+	if (iu < 0 || iv < 0 || iu >= navmmw || iv >= navmmh)
+		return false;
+	return navmm[(size_t)iv * navmmw + iu] != 0;
+}
 
 static boolean K_NavIsPit(sector_t *sec)
 {
@@ -283,15 +356,21 @@ static struct
 } navtrace;
 
 // Solid midtexture (fences, rails): same rule as P_LineOpening, Effect 4
-// with a valid front midtexture. True if a kart in the opening between
-// 'bottom' and 'top' can neither pass under it nor step over it.
-static boolean K_NavMidtexBlocks(line_t *ld, fixed_t top, fixed_t bottom, fixed_t maxstep)
+// with a valid front midtexture. True if a kart standing at 'bottom' (its
+// z) can neither pass under it nor step over it. As in the engine, the
+// texture is placed against the opening between the two *sectors'* floors
+// and ceilings (not 3D floors, not the kart): a kart on a bridge 600 units
+// above the sector floor is not touched by a fence texture that hangs on the
+// floor. (Placing it at the kart's height made MAP01's bridge look cut by
+// walls along every sector border, which pinned the racing line.)
+static boolean K_NavMidtexBlocks(line_t *ld, fixed_t x, fixed_t y, fixed_t bottom, fixed_t maxstep)
 {
 	side_t *side;
 	INT32 texnum;
-	fixed_t texheight, textop, texbottom;
+	fixed_t texheight, textop, texbottom, openbottom, opentop, f1, f2, c1, c2;
+	sector_t *fs = ld->frontsector, *bs = ld->backsector;
 
-	if (!(ld->flags & ML_EFFECT4) || ld->polyobj)
+	if (!(ld->flags & ML_EFFECT4) || ld->polyobj || !bs)
 		return false;
 
 	side = &sides[ld->sidenum[0]];
@@ -301,19 +380,26 @@ static boolean K_NavMidtexBlocks(line_t *ld, fixed_t top, fixed_t bottom, fixed_
 
 	texheight = textures[texnum]->height << FRACBITS;
 
+	f1 = P_GetZAt(fs->f_slope, x, y, fs->floorheight);
+	f2 = P_GetZAt(bs->f_slope, x, y, bs->floorheight);
+	c1 = P_GetZAt(fs->c_slope, x, y, fs->ceilingheight);
+	c2 = P_GetZAt(bs->c_slope, x, y, bs->ceilingheight);
+	openbottom = max(f1, f2);
+	opentop = min(c1, c2);
+
 	if ((ld->flags & ML_EFFECT5) && !side->repeatcnt) // "infinite" repeat
 	{
-		texbottom = bottom + side->rowoffset;
-		textop = top + side->rowoffset;
+		texbottom = openbottom + side->rowoffset;
+		textop = opentop + side->rowoffset;
 	}
 	else if (!!(ld->flags & ML_DONTPEGBOTTOM) ^ !!(ld->flags & ML_EFFECT3))
 	{
-		texbottom = bottom + side->rowoffset;
+		texbottom = openbottom + side->rowoffset;
 		textop = texbottom + texheight*(side->repeatcnt+1);
 	}
 	else
 	{
-		textop = top + side->rowoffset;
+		textop = opentop + side->rowoffset;
 		texbottom = textop - texheight*(side->repeatcnt+1);
 	}
 
@@ -382,9 +468,7 @@ static boolean PTR_NavLine(intercept_t *in)
 		}
 		// A fence along the pit edge stops the jump too. The kart crosses
 		// the line at its take-off height (curz).
-		if (K_NavMidtexBlocks(ld,
-			min(K_NavCeilingAbove(from, x, y, navtrace.curz), K_NavCeilingAbove(to, x, y, navtrace.curz)),
-			navtrace.curz, maxstep))
+		if (K_NavMidtexBlocks(ld, x, y, navtrace.curz, maxstep))
 		{
 			navtrace.blocked = true;
 			return false;
@@ -415,7 +499,7 @@ static boolean PTR_NavLine(intercept_t *in)
 		return false;
 	}
 
-	if (K_NavMidtexBlocks(ld, top, bottom, maxstep))
+	if (K_NavMidtexBlocks(ld, x, y, bottom, maxstep))
 	{
 		navtrace.blocked = true;
 		return false;
@@ -511,10 +595,18 @@ static boolean K_NavTrace(fixed_t x1, fixed_t y1, fixed_t x2, fixed_t y2, boolea
 	boolean pit2 = false;
 	fixed_t za, zb;
 
-	if (!K_NavTraceLine(x1 + ox, y1 + oy, x2 + ox, y2 + oy, jump, z1, pit, &za))
+	// The side traces run a little past both ends (NAV_TRACEEXT of the
+	// kart's radius): a wall crossing the move at a shallow angle (MAP03:
+	// 15 degrees) can cross the strip between the two traces beyond the end
+	// of one and before the start of the other, so neither sees it, though
+	// it passes through the kart.
+	fixed_t ex = FixedMul(FINECOSINE(R_PointToAngle2(x1, y1, x2, y2) >> ANGLETOFINESHIFT), FixedMul(r, NAV_TRACEEXT));
+	fixed_t ey = FixedMul(FINESINE(R_PointToAngle2(x1, y1, x2, y2) >> ANGLETOFINESHIFT), FixedMul(r, NAV_TRACEEXT));
+
+	if (!K_NavTraceLine(x1 + ox - ex, y1 + oy - ey, x2 + ox + ex, y2 + oy + ey, jump, z1, pit, &za))
 		return false;
 
-	if (!K_NavTraceLine(x1 - ox, y1 - oy, x2 - ox, y2 - oy, jump, z1, &pit2, &zb))
+	if (!K_NavTraceLine(x1 - ox - ex, y1 - oy - ey, x2 - ox + ex, y2 - oy + ey, jump, z1, &pit2, &zb))
 	{
 		if (pit)
 			*pit = pit2;
@@ -525,12 +617,26 @@ static boolean K_NavTrace(fixed_t x1, fixed_t y1, fixed_t x2, fixed_t y2, boolea
 	// traces climbed to.
 	if (z2)
 	{
+		boolean endpit = false;
 		fixed_t zend = K_NavSurfaceAt(R_PointInSubsector(x2, y2)->sector, x2, y2,
-			max(za, zb), FixedMul(MAXSTEPMOVE, mapobjectscale), NULL);
+			max(za, zb), FixedMul(MAXSTEPMOVE, mapobjectscale), &endpit);
 
 		if (zend > max(za, zb) + FixedMul(MAXSTEPMOVE, mapobjectscale)
 			&& K_NavIsFOFTop(R_PointInSubsector(x2, y2)->sector, x2, y2, zend)) // a solid block, not a surface
 			return false;
+
+		// The two side traces can both miss a line that crosses the move
+		// between them at a shallow angle (MAP03: a cliff down into a
+		// pit ran almost along the move, 12:1). So also judge the end
+		// point itself: ending in a death pit is a pit, whatever the
+		// traces saw. (Not the step height: ramps legitimately rise more
+		// than a step per cell.)
+		if (!jump && endpit)
+		{
+			if (pit)
+				*pit = true;
+			return false;
+		}
 		*z2 = zend;
 	}
 
@@ -1284,6 +1390,8 @@ static UINT32 K_NavEnterCost(INT32 node, INT32 dir)
 		cost += costpit[navnodes[node].pitdist];
 	if (navnodes[node].flags & NAVF_OFFROAD)
 		cost += COST_OFFROAD;
+	if (navnodes[node].flags & NAVF_OFFCOURSE)
+		cost += COST_OFFCOURSE;
 	if (navnodes[node].flags & NAVF_LAUNCHRISK)
 		cost += COST_LAUNCHRISK;
 
@@ -1467,6 +1575,9 @@ static void K_NavBuildFields(void)
 		if ((s1 >= 2 && s1 <= 4) || (sec && sludge[sec - sectors]))
 			navnodes[n].flags |= NAVF_OFFROAD;
 
+		if (!K_NavMinimapOK(K_NavCellX(navnodes[n].cx), K_NavCellY(navnodes[n].cy)))
+			navnodes[n].flags |= NAVF_OFFROAD | NAVF_OFFCOURSE;
+
 		if (s4 == 10)
 			navgate[n] = 0;
 		else if (s4 == 1)
@@ -1552,6 +1663,7 @@ void K_BotNavReset(void)
 	NAVFREE(navgate);
 	NAVFREE(heapd);
 	NAVFREE(heapn);
+	K_NavMinimapFree();
 
 	heapsize = heapmax = 0;
 	numnavnodes = numnavtargets = 0;
@@ -1610,6 +1722,7 @@ static void K_BotNavBuild(void)
 	for (i = 0; i < navw * navh; i++)
 		navindex[i] = -1;
 
+	K_NavMinimapBuild();
 	K_NavBlockSolidThings();
 	K_NavFlood();
 	K_NavMargins(NAVF_PITEDGE, true, PIT_MARGIN);
@@ -2208,6 +2321,9 @@ void K_BotNavDump(const char *path)
 	}
 
 	fprintf(f, "grid %d %d %d %d %d\n", navw, navh, navorgx >> FRACBITS, navorgy >> FRACBITS, navcell >> FRACBITS);
+	fprintf(f, "minimap %d %d %d %d %d %d %d %d %d\n", minimapinfo.minimap_pic ? minimapinfo.minimap_pic->width : 0,
+		minimapinfo.minimap_pic ? minimapinfo.minimap_pic->height : 0, minimapinfo.min_x, minimapinfo.max_x,
+		minimapinfo.min_y, minimapinfo.max_y, minimapinfo.zoom, minimapinfo.offs_x, minimapinfo.offs_y);
 	fprintf(f, "targets %d", numnavtargets);
 	for (t = 0; t < numnavtargets; t++)
 		fprintf(f, " %d", navtargetnum[t]);
@@ -2267,6 +2383,28 @@ void K_BotNavProbe(fixed_t x, fixed_t y)
 			(INT32)(rover->master->frontsector - sectors),
 			P_GetFFloorTopZAt(rover, x, y) >> FRACBITS, P_GetFFloorBottomZAt(rover, x, y) >> FRACBITS,
 			(unsigned)rover->flags, K_NavSolidFOF(rover) ? " solid" : "", (rover->flags & FF_EXISTS) ? "" : " (does not exist)");
+
+	// Linedefs within 96 units: where a wall or a sector border could be.
+	{
+		INT32 li;
+		for (li = 0; li < (INT32)numlines; li++)
+		{
+			const line_t *l = &lines[li];
+			double ax = FIXED_TO_FLOAT(l->v1->x), ay = FIXED_TO_FLOAT(l->v1->y);
+			double dx = FIXED_TO_FLOAT(l->v2->x) - ax, dy = FIXED_TO_FLOAT(l->v2->y) - ay;
+			double len2 = dx*dx + dy*dy, t, ex, ey;
+
+			t = len2 > 0.0 ? ((FIXED_TO_FLOAT(x) - ax)*dx + (FIXED_TO_FLOAT(y) - ay)*dy) / len2 : 0.0;
+			t = t < 0.0 ? 0.0 : t > 1.0 ? 1.0 : t;
+			ex = ax + t*dx - FIXED_TO_FLOAT(x);
+			ey = ay + t*dy - FIXED_TO_FLOAT(y);
+			if (ex*ex + ey*ey > 96.0*96.0)
+				continue;
+			CONS_Printf("  line %d (%.0f,%.0f)-(%.0f,%.0f) flags %x special %d front sector %d%s back %d  dist %.0f\n", li,
+				ax, ay, ax + dx, ay + dy, (unsigned)l->flags, l->special, (INT32)(l->frontsector - sectors),
+				"", l->backsector ? (INT32)(l->backsector - sectors) : -1, sqrt(ex*ex + ey*ey));
+		}
+	}
 
 	cx = K_NavCellIndex(x, navorgx);
 	cy = K_NavCellIndex(y, navorgy);

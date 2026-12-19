@@ -1744,8 +1744,121 @@ The bridge wobble after cp8 stays with the B-spline: it comes from the optimiser
 the cp9 turn, not from the spine. The B-spline also left a kink and a gap near the cp9 gate.
 `LINE_BSPLINE` is 0 (off); the code is kept for reference.
 
+### Offset smoothing (2026-12-18)
+
+The jitter came from the optimiser moving each control sample (every 4th) on its own, not from the
+spine. `K_LineSmoothOffsets` (`LINE_OFFSMOOTH`, 8 passes, 0 = off) now low-pass filters the optimised
+offsets along the line with Taubin smoothing (a shrinking step then a slightly larger inflating one,
+so apexes keep their size), clamped to the corridor bounds, pinned samples fixed, before the
+Catmull-Rom fill-in. MAP01, 7 bots: 7/7 finished (171-183 s), 3 wall hits in the first 5 s plus 3
+over the race. Not yet compared with a steer-episode count against the old line.
+
+### MAP01 bridge "L" (2026-12-18): fence textures were placed at the kart's height
+
+- **Minimap:** it is a pre-rendered picture (`MAPxxR` lump, `P_InitMinimapInfo`); the engine only
+  takes the BSP bounding box from the geometry. It holds no course data.
+- **Cause of the "L":** the bridge is a solid 3D floor (top 700) over sectors 910 and 913, split by
+  long Effect-4 linedefs (2631, 3147) with a midtexture. `K_NavMidtexBlocks` placed that texture
+  against the kart's height; the engine places it against the sectors' floor/ceiling opening
+  (`P_LineOpening`), far below a bridge. So every sector border on the bridge was a wall, cells
+  next to it lost their diagonal links, the width measure returned 0 there, and the corridor
+  collapsed (`lo == hi`): 9 samples pinned to the spine on the diagonal, then a turn.
+- **Fix:** `K_NavMidtexBlocks` now uses the sector opening. MAP01: pinned samples 28 -> 17,
+  blocked steps 2 -> 1, the line is one sweeping arc; 7/7 bots finish (171-178 s). Jump edges
+  went 1129 -> 1650 (jump traces over pits are also no longer stopped by fences at floor level):
+  watch for new bad jumps.
+- `botnavprobe` now also lists the linedefs within 96 units.
+
+### Bezier fill-in, less offset smoothing, MAP03 wall leaks (2026-12-18, second pass)
+
+- **Final line:** the samples between the optimised control points (every 4th) are now cubic Bezier
+  segments (handle = a third of the chord along the neighbours' direction) instead of Catmull-Rom.
+  `LINE_OFFSMOOTH` went from 8 to 2 passes. Spine smoothing was *not* reduced: span 4/3 with 2
+  passes gave bending energy 10-13 against 2.1 and a 1.8 rad/sample spike (`LINE_SMOOTHSPAN`,
+  `LINE_SMOOTHPASSES` are now overridable defines for tuning).
+- **MAP03 leaks:** `K_NavTrace` let moves through walls and cliffs that cross the move at a shallow
+  angle between the two side traces (an impassable diagonal wall at 15 degrees; a 200-unit cliff into
+  a pit at about 5 degrees). Fixes: side traces extend `NAV_TRACEEXT` (half a kart radius) past both
+  ends, and a move that ends in a death pit is a pit. A third centre trace was tried and rejected:
+  cell centres sit exactly on map vertices, and it cut half the course. Result on MAP03: 88k -> 69k
+  cells, jumps 5431 -> 2121; bots now pass checkpoints 1-4 (before: stuck at (-2700,4380) after
+  checkpoint 1). MAP01 (7/7, 167-176 s), MAP02, MAP05, MAP48 (3 bots each) still finish.
+- **MAP03 still incomplete:** bots stall near (6300..6600, 250..500) before checkpoint 5, and
+  checkpoints 8-12 have no route. The staff ghost (`playdemo MAP03S01 -force`) stays at z 1000 and
+  flies/climbs over the whole bottom of the map (z up to 1784, from (8918,-6680) to (-3156,-8449));
+  the old graph "connected" it with a fake 288-unit step up a cliff at (1312,-9000). The real
+  connection needs long ramp jumps or steep roads that the graph does not model.
+
+### The course minimap as a guide (2026-12-18, owner's idea)
+
+- **What it is:** `MAPxxR`, a 100x100 patch the author draws; the HUD places it with
+  `minimapinfo` (zoom, offsets; about 256 units a pixel on MAP03, strokes about 5 pixels wide).
+  It draws the street loop and leaves out what is not course. On MAP03 it excludes the park
+  inside the loop, which is behind an iron fence made of a midtexture/FOF that the bot graph does
+  not see: the old route and racing line ran through the park and bots hit the fence at about
+  (6320, 260) before checkpoint 5.
+- **Use (`K_NavMinimapBuild`, `K_NavMinimapOK`, `cv_botminimap`, default On):** a soft mask.
+  Nodes whose cell centre is outside the drawn course get `NAVF_OFFCOURSE | NAVF_OFFROAD`: cost
+  +80 +220 to enter, and the edge of the racing line's corridor, but not forbidden. A hard mask
+  was tried first: MAP03 improved, but MAP02 and MAP48 lost their jumps (landings sit at the
+  picture's edge) and had no lap path. No picture (`MAPxxR` missing): nothing is masked.
+  `botnavdump` writes a `minimap` record (size, bounds, zoom, offsets) to draw the overlay.
+- **Results (3 bots each):** MAP01 3/3 (164-167 s), MAP02 3/3 (217-221 s, but 15 setbacks a bot;
+  was 5-6), MAP05 3/3, MAP48 3/3. MAP03: all bots pass checkpoints 1-7 in about 60 s with no
+  stalls (before: stuck at the fence before checkpoint 5), then lose the route at the gap in the
+  bottom straight after checkpoint 7 (x 900-2700, y -9500, about 1800 units across).
+- **Next on MAP03:** that gap needs a ramp jump in the graph (the staff ghost flies it).
+
 Ideas not yet tried for the bridge: ignore a corner's benefit until the line is within some distance
 of it, or smooth the final offsets along the line rather than the spine.
 
 Note: this branch's changes (autopilot, mapdbg, steering rework, lateral tolerance, heat line,
 sludge detection, MAP05 pillar fix, racing line fixes) are described in the sections above.
+
+### Dynamic avoidance (2026-12-18, owner's request)
+
+The line is planned from geometry, so it cannot know what the geometry hides.
+Bots now follow it until the stretch ahead is blocked, then aim sideways of
+it (`K_LineAvoid`, `k_botline.c`) and let the shift go again once past.
+
+- **Look-ahead:** every tic, the line samples from the bot to
+  `look + 192 + 4v` units ahead are tested with `K_LineBlockedAt`: solid
+  things found through the blockmap (read-only, no `P_CheckPosition`;
+  players, pickups and missiles are ignored) and the wall-hit memory.
+- **Detour:** the smallest sideways shift (steps of 48, up to 480) that
+  clears every blocked sample plus one on each side, inside the corridor
+  (`lo`/`hi` minus a margin). The side chosen last is tried first so the
+  choice does not flip. The shift moves the pure-pursuit target, at most
+  10 units per tic, and the straight-line wheel hold is off while it is
+  applied. It returns to 0 when nothing is in the way.
+- **Wall-hit memory:** `K_BotLineNoteHit` (called where `k_bot.c` counts a
+  wall hit) records the point just ahead of the kart; later bots detour
+  around it. This is for what the map data does not show. Reset per map.
+- **Always on:** no cvar.
+- **Test (MAP03 only, as asked):** a Lua script spawned two solid blocks
+  (radius 56) on the racing line at tic 700, after the grid was built.
+  3 bots, avoidance disabled: a wall hit and a stall at the first block.
+  avoidance on: all three passed both blocks with no hit.
+- **Not done:** other karts are not avoided; no speed reduction while
+  detouring; nothing replans the nav graph itself. MAP03 checkpoints 8-12
+  still have no route (the gap in the bottom straight), so bots leave the
+  race there; this is separate from avoidance.
+
+### Rejoin line (2026-12-18, owner's request)
+
+Off the ideal line, the bot used to aim at the line's normal look-ahead
+point, which turns sharply when the sideways error is large. Now the aim
+point moves farther along the line the farther off it is (`LINE_REJOIN` = 2 units
+ahead per unit of sideways error, always on, no cvar; capped at 1600), so
+the kart runs at a shallow angle straight to a rejoin point, and the point
+comes back to the normal look-ahead as the error closes. It is used only
+while the line is straight over that distance (a chord across a curve
+would cut it). The route and the ideal line are unchanged.
+
+Measured (3 bots, 1500 tics of MAP03, steering log): mean |steer| 260 ->
+230 and mean tic-to-tic change 235 -> 199 at rejoin 5 (then a cvar) (10 was no
+better). MAP01, 3 bots, 3 laps: off 162-165 s, no wall hits; 5: 171-174 s
+with a wall hit each; 2: 166-174 s, 1 wall hit on two bots. So gentler
+steering costs lap time and a few wall hits on MAP01 so far (runs are not
+deterministic; only one race per setting). Open question for the owner:
+keep it at 2, or default to Off.

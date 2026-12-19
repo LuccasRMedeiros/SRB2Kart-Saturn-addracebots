@@ -66,8 +66,15 @@
 #ifndef LINE_BSPLINE
 #define LINE_BSPLINE 0         // spine B-spline control spacing in samples; 0 = moving average (B-spline tested on MAP01: worse)
 #endif
+#ifndef LINE_OFFSMOOTH
+#define LINE_OFFSMOOTH 2       // Taubin passes over the optimised offsets (0 = off), see K_LineSmoothOffsets
+#endif
+#ifndef LINE_SMOOTHPASSES
 #define LINE_SMOOTHPASSES 3    // smoothing passes over the spine
+#endif
+#ifndef LINE_SMOOTHSPAN
 #define LINE_SMOOTHSPAN   8    // samples on each side averaged when smoothing it
+#endif
 #define LINE_MAXWIDTH  1536    // widths are measured up to this
 #define LINE_MARGIN_WALL    24.0f  // kept from walls (plus the coarse width measure)
 #define LINE_MARGIN_PIT     80.0f  // kept from pit edges
@@ -95,6 +102,9 @@
 // How much of the turning model's limit the line asks for. Below 1 because
 // momentum follows the kart's facing with a lag (K_MomentumToFacing).
 #define LINE_GRIP      0.8f
+// Rejoin: units ahead on the line to aim at per unit of sideways error
+// (see K_BotLineSteer).
+#define LINE_REJOIN    2.0f
 #define LINE_STRAIGHTCURV 0.0012f // curvature (1/units) under which the line counts as straight
 
 boolean botline_straight[MAXPLAYERS];
@@ -135,10 +145,22 @@ static struct
 	boolean on;  // following the line (with hysteresis)
 } lineplayer[MAXPLAYERS];
 
+// Dynamic avoidance (see K_LineAvoid): the sideways shift each bot is
+// applying to its look-ahead point, and where bots have hit something the
+// map data did not warn about.
+static float avoidshift[MAXPLAYERS];
+static SINT8 avoidside[MAXPLAYERS]; // side chosen last, to keep the choice
+
+#define AVOID_MEM 64
+static struct { float x, y; fixed_t z; UINT8 hits; } avoidmem[AVOID_MEM];
+static INT32 numavoidmem = 0;
+
 void K_BotLineResetPlayer(INT32 playernum)
 {
 	lineplayer[playernum].idx = -1;
 	lineplayer[playernum].on = false;
+	avoidshift[playernum] = 0.0f;
+	avoidside[playernum] = 0;
 }
 
 void K_BotLineReset(void)
@@ -151,6 +173,7 @@ void K_BotLineReset(void)
 	numline = 0;
 	linelength = 0.0f;
 	linebuilt = linefailed = false;
+	numavoidmem = 0;
 
 	for (i = 0; i < MAXPLAYERS; i++)
 		K_BotLineResetPlayer(i);
@@ -559,6 +582,44 @@ static void K_LineRelax(INT32 step, float topspeed)
 	}
 }
 
+// The optimiser moves each control sample on its own, so its offsets carry
+// small jitter, and every bit of it is a steering correction for a bot that
+// follows the line. Low-pass filter the offsets along the line before the
+// samples in between are placed. A plain moving average would shrink every
+// apex (the offsets peak there); Taubin smoothing alternates a shrinking
+// step (lambda) with a slightly larger inflating one (mu) so low frequencies,
+// the corners themselves, keep their size. Offsets stay inside their bounds,
+// and samples that are pinned (jumps, no room) do not move.
+static void K_LineSmoothOffsets(void)
+{
+	const float lambda = 0.5f, mu = -0.53f;
+	INT32 pass, i, count = numline / LINE_FINE;
+	float *tmp = Z_Malloc(count * sizeof (float), PU_STATIC, NULL);
+
+	for (pass = 0; pass < LINE_OFFSMOOTH * 2; pass++)
+	{
+		float f = (pass & 1) ? mu : lambda;
+
+		for (i = 0; i < count; i++)
+		{
+			const linept_t *p = &line[i * LINE_FINE];
+			float prev = line[K_LineWrap((i - 1) * LINE_FINE)].off, next = line[K_LineWrap((i + 1) * LINE_FINE)].off;
+			float o = p->off;
+
+			if (p->lo < p->hi && !p->jump)
+			{
+				o += f * ((prev + next) / 2.0f - p->off);
+				o = max(p->lo, min(p->hi, o));
+			}
+			tmp[i] = o;
+		}
+		for (i = 0; i < count; i++)
+			line[i * LINE_FINE].off = tmp[i];
+	}
+
+	Z_Free(tmp);
+}
+
 static void K_LineOptimize(void)
 {
 	INT32 step, i;
@@ -583,25 +644,46 @@ static void K_LineOptimize(void)
 		}
 	}
 
+#if LINE_OFFSMOOTH
+	K_LineSmoothOffsets();
+#endif
+
 	// The finest level is LINE_FINE samples apart: below that, the spine
 	// still carries the grid's noise. The samples in between are placed on
-	// a Catmull-Rom curve through the optimised ones.
+	// a cubic Bezier curve through the optimised ones.
 	for (i = 0; i < numline; i += LINE_FINE)
 		K_LinePos(i, &line[i].x, &line[i].y);
 
+	// Cubic Bezier segments between the optimised samples. The handle at
+	// each sample points along the direction between its neighbours and is a
+	// third of the distance to the sample it leads toward, so uneven spacing
+	// can't make the curve overshoot or loop (a uniform Catmull-Rom spline,
+	// the same curve for even spacing, does).
 	for (i = 0; i < numline; i += LINE_FINE)
 	{
 		const linept_t *p0 = &line[K_LineWrap(i - LINE_FINE)], *p1 = &line[i];
 		const linept_t *p2 = &line[K_LineWrap(i + LINE_FINE)], *p3 = &line[K_LineWrap(i + 2*LINE_FINE)];
+		float chord = (float)hypot(p2->x - p1->x, p2->y - p1->y);
+		float t1x = p2->x - p0->x, t1y = p2->y - p0->y, t2x = p3->x - p1->x, t2y = p3->y - p1->y;
+		float l1 = (float)hypot(t1x, t1y), l2 = (float)hypot(t2x, t2y);
+		float b1x, b1y, b2x, b2y;
 		INT32 j;
+
+		if (l1 > 0.0f) { t1x /= l1; t1y /= l1; }
+		if (l2 > 0.0f) { t2x /= l2; t2y /= l2; }
+		b1x = p1->x + t1x * chord / 3.0f;
+		b1y = p1->y + t1y * chord / 3.0f;
+		b2x = p2->x - t2x * chord / 3.0f;
+		b2y = p2->y - t2y * chord / 3.0f;
 
 		for (j = 1; j < LINE_FINE; j++)
 		{
-			float t = (float)j / LINE_FINE, t2 = t*t, t3 = t2*t;
+			float t = (float)j / LINE_FINE, u = 1.0f - t;
+			float c0 = u*u*u, c1 = 3.0f*u*u*t, c2 = 3.0f*u*t*t, c3 = t*t*t;
 			linept_t *q = &line[K_LineWrap(i + j)];
 
-			q->x = 0.5f * (2.0f*p1->x + (p2->x - p0->x)*t + (2.0f*p0->x - 5.0f*p1->x + 4.0f*p2->x - p3->x)*t2 + (3.0f*p1->x - p0->x - 3.0f*p2->x + p3->x)*t3);
-			q->y = 0.5f * (2.0f*p1->y + (p2->y - p0->y)*t + (2.0f*p0->y - 5.0f*p1->y + 4.0f*p2->y - p3->y)*t2 + (3.0f*p1->y - p0->y - 3.0f*p2->y + p3->y)*t3);
+			q->x = c0*p1->x + c1*b1x + c2*b2x + c3*p2->x;
+			q->y = c0*p1->y + c1*b1y + c2*b2y + c3*p2->y;
 			// keep 'off' meaningful for the dump and debug output
 			q->off = (q->x - q->cx) * q->nx + (q->y - q->cy) * q->ny;
 		}
@@ -877,6 +959,177 @@ static INT32 K_LineNearest(float x, float y, fixed_t z, INT32 from, INT32 count,
 	return best;
 }
 
+
+// ---------------------------------------------------------------------------
+// Dynamic avoidance
+// ---------------------------------------------------------------------------
+//
+// The racing line is planned from the map's geometry, so it can't know about
+// what that geometry hides (a fence the sectors don't show, an object
+// placed in the middle of the road). The bot follows the line until the
+// stretch just ahead is blocked, then moves its aim sideways by the smallest
+// amount that clears it, and lets that go again once the obstacle is
+// passed. Obstacles come from two places, both read-only: solid things
+// found through the blockmap, and the spots where bots hit a wall (the
+// kart bounces: whatever the data says, something is there).
+
+#define AVOID_CLEAR    24.0f   // room kept beyond the kart's radius
+#define AVOID_STEP     48.0f   // sideways shifts tried, in steps of this
+#define AVOID_MAXSHIFT 480.0f
+#define AVOID_RATE     10.0f   // shift change per tic
+#define AVOID_MEMRADIUS 72.0f  // what a recorded wall hit blocks
+
+static mobj_t *avoidself;
+static float avoidx, avoidy, avoidr;
+static fixed_t avoidz;
+static boolean avoidhit;
+
+static boolean PIT_LineAvoid(mobj_t *thing)
+{
+	float r;
+
+	if (thing == avoidself || thing->player)
+		return true;
+	if (!(thing->flags & MF_SOLID) || (thing->flags & (MF_SPECIAL|MF_NOCLIP|MF_NOCLIPTHING|MF_MISSILE)))
+		return true;
+	if (thing->z >= avoidz + mobjinfo[MT_PLAYER].height || thing->z + thing->height <= avoidz)
+		return true;
+
+	r = FIXED_TO_FLOAT(thing->radius) + avoidr;
+	if ((float)hypot(FIXED_TO_FLOAT(thing->x) - avoidx, FIXED_TO_FLOAT(thing->y) - avoidy) < r)
+		avoidhit = true;
+	return !avoidhit;
+}
+
+// Would a kart standing at (x, y, z) touch something?
+static boolean K_LineBlockedAt(mobj_t *self, float x, float y, fixed_t z, float sc)
+{
+	INT32 i, bx, by, xl, xh, yl, yh;
+	float kr = FIXED_TO_FLOAT(mobjinfo[MT_PLAYER].radius) * sc + AVOID_CLEAR * sc;
+
+	for (i = 0; i < numavoidmem; i++)
+		if (avoidmem[i].hits && abs(z - avoidmem[i].z) < 64*FRACUNIT
+			&& hypotf(avoidmem[i].x - x, avoidmem[i].y - y) < AVOID_MEMRADIUS * sc + kr * 0.5f)
+			return true;
+
+	avoidself = self;
+	avoidx = x;
+	avoidy = y;
+	avoidz = z;
+	avoidhit = false;
+	avoidr = kr;
+
+	// The blockmap holds things by their position only: widen by the
+	// biggest radius anything solid is likely to have.
+	{
+		fixed_t reach = FLOAT_TO_FIXED(kr) + 128*FRACUNIT;
+		xl = (INT32)((unsigned)(FLOAT_TO_FIXED(x) - reach - bmaporgx) >> MAPBLOCKSHIFT);
+		xh = (INT32)((unsigned)(FLOAT_TO_FIXED(x) + reach - bmaporgx) >> MAPBLOCKSHIFT);
+		yl = (INT32)((unsigned)(FLOAT_TO_FIXED(y) - reach - bmaporgy) >> MAPBLOCKSHIFT);
+		yh = (INT32)((unsigned)(FLOAT_TO_FIXED(y) + reach - bmaporgy) >> MAPBLOCKSHIFT);
+	}
+	if (xl < 0) xl = 0;
+	if (yl < 0) yl = 0;
+	if (xh >= bmapwidth) xh = bmapwidth - 1;
+	if (yh >= bmapheight) yh = bmapheight - 1;
+
+	for (by = yl; by <= yh; by++)
+		for (bx = xl; bx <= xh; bx++)
+			if (!P_BlockThingsIterator(bx, by, PIT_LineAvoid))
+				return true;
+	return avoidhit;
+}
+
+// A bot hit a wall at the spot just ahead of it: remember it.
+void K_BotLineNoteHit(player_t *player)
+{
+	mobj_t *mo = player->mo;
+	float x, y, sc = K_LineScale();
+	INT32 i;
+
+	if (!mo)
+		return;
+
+	x = FIXED_TO_FLOAT(mo->x + FixedMul(mo->radius, FINECOSINE(mo->angle >> ANGLETOFINESHIFT)));
+	y = FIXED_TO_FLOAT(mo->y + FixedMul(mo->radius, FINESINE(mo->angle >> ANGLETOFINESHIFT)));
+
+	for (i = 0; i < numavoidmem; i++)
+		if (hypotf(avoidmem[i].x - x, avoidmem[i].y - y) < AVOID_MEMRADIUS * sc)
+		{
+			if (avoidmem[i].hits < 255)
+				avoidmem[i].hits++;
+			return;
+		}
+
+	if (numavoidmem < AVOID_MEM)
+	{
+		avoidmem[numavoidmem].x = x;
+		avoidmem[numavoidmem].y = y;
+		avoidmem[numavoidmem].z = mo->z;
+		avoidmem[numavoidmem].hits = 1;
+		numavoidmem++;
+	}
+}
+
+// The sideways shift (left positive) that takes the line, from sample k on
+// for 'ahead' units, clear of obstacles; 0 when it is clear already, and
+// *blocked says whether anything is in the way at all.
+static float K_LineAvoid(player_t *player, INT32 k, float ahead, float sc, boolean *blocked)
+{
+	INT32 pnum = (INT32)(player - players);
+	INT32 n = (INT32)(ahead / (LINE_SPACING * sc)) + 1, i, first = -1, last = -1, s, tries;
+	float best = 0.0f;
+	const SINT8 pref = avoidside[pnum];
+
+	*blocked = false;
+
+	for (i = 0; i < n; i++)
+	{
+		const linept_t *p = &line[K_LineWrap(k + i)];
+
+		if (p->jump)
+			break; // airborne: nothing to steer around
+		if (K_LineBlockedAt(player->mo, p->x, p->y, p->z, sc))
+		{
+			if (first < 0)
+				first = i;
+			last = i;
+		}
+	}
+
+	if (first < 0)
+		return 0.0f;
+	*blocked = true;
+
+	// Smallest shift that clears every blocked sample (and one either side,
+	// for the kart's length), within the road.
+	for (tries = 1; tries <= (INT32)(AVOID_MAXSHIFT / AVOID_STEP); tries++)
+	for (s = 0; s < 2; s++)
+	{
+		INT32 sign = ((s == 0) == (pref >= 0)) ? 1 : -1;
+		float shift = sign * tries * AVOID_STEP * sc;
+		boolean ok = true;
+
+		for (i = max(first - 1, 0); i <= last + 1 && ok; i++)
+		{
+			const linept_t *p = &line[K_LineWrap(k + i)];
+			float o = shift + p->off; // offset from the spine
+
+			if (o < p->lo + 24.0f * sc || o > p->hi - 24.0f * sc)
+				ok = false;
+			else if (K_LineBlockedAt(player->mo, p->x + p->nx * shift, p->y + p->ny * shift, p->z, sc))
+				ok = false;
+		}
+		if (ok)
+		{
+			best = shift;
+			avoidside[pnum] = (SINT8)sign;
+			return best;
+		}
+	}
+	return 0.0f; // nowhere to go: the stall handling gets it
+}
+
 boolean K_BotLineSteer(player_t *player, fixed_t *tx, fixed_t *ty, fixed_t *speed)
 {
 	INT32 pnum = (INT32)(player - players);
@@ -951,6 +1204,37 @@ boolean K_BotLineSteer(player_t *player, fixed_t *tx, fixed_t *ty, fixed_t *spee
 	// Look ahead along the line, farther at speed.
 	v = FIXED_TO_FLOAT(player->speed);
 	look = (128.0f * sc) + 6.0f * v;
+
+	// The line the kart can drive from where it is back to the ideal one: a
+	// straight run at a shallow angle to a point of the line ahead, instead
+	// of the sharp turn that the plain look-ahead point gives when far
+	// from it. The farther off the line, the farther ahead that point (about
+	// LINE_REJOIN units per unit of sideways error); the closer it gets, the
+	// closer the point comes, and at the line it is the normal look-ahead.
+	if (seglen > 0.0f)
+	{
+		float lat = fabsf((segx * (y - (line[k].y + t * segy)) - segy * (x - (line[k].x + t * segx))) / seglen);
+		float rj = (lat - fabsf(avoidshift[pnum])) * LINE_REJOIN;
+
+		if (lat > 24.0f * sc && rj > look)
+		{
+			// Only while the line is straight over that distance: a chord
+			// across a curve would cut it.
+			float dd = -t * seglen;
+			INT32 jj;
+			boolean straight = true;
+
+			rj = min(rj, 1600.0f * sc);
+			for (jj = k; dd < rj && straight; jj = K_LineWrap(jj + 1))
+			{
+				if (line[jj].jump || fabsf(line[jj].curv) * sc >= LINE_STRAIGHTCURV)
+					straight = false;
+				dd += line[jj].seg;
+			}
+			if (straight)
+				look = rj;
+		}
+	}
 	togo = look + t * seglen;
 	j = k;
 	while (togo > line[j].seg && togo > 0.0f)
@@ -961,8 +1245,31 @@ boolean K_BotLineSteer(player_t *player, fixed_t *tx, fixed_t *ty, fixed_t *spee
 	{
 		INT32 jn = K_LineWrap(j + 1);
 		float f = (line[j].seg > 0.0f) ? togo / line[j].seg : 0.0f;
-		*tx = FLOAT_TO_FIXED(line[j].x + f * (line[jn].x - line[j].x));
-		*ty = FLOAT_TO_FIXED(line[j].y + f * (line[jn].y - line[j].y));
+		float px = line[j].x + f * (line[jn].x - line[j].x);
+		float py = line[j].y + f * (line[jn].y - line[j].y);
+		float nx = line[j].nx + f * (line[jn].nx - line[j].nx);
+		float ny = line[j].ny + f * (line[jn].ny - line[j].ny);
+		float nl = hypotf(nx, ny), want = 0.0f, dsh;
+		boolean blocked = false;
+
+		// Dynamic avoidance: aim sideways of the line while something is
+		// in the way (see K_LineAvoid), letting the shift go again after.
+		want = K_LineAvoid(player, k, look + 192.0f * sc + 4.0f * v, sc, &blocked);
+		dsh = want - avoidshift[pnum];
+		avoidshift[pnum] += max(-AVOID_RATE * sc, min(AVOID_RATE * sc, dsh));
+		if (fabsf(avoidshift[pnum]) < 0.5f)
+			avoidshift[pnum] = 0.0f;
+
+		if (nl > 0.0f && avoidshift[pnum] != 0.0f)
+		{
+			px += nx / nl * avoidshift[pnum];
+			py += ny / nl * avoidshift[pnum];
+		}
+		if (blocked && cv_botdebug.value == 2 && leveltime % 10 == 0)
+			CONS_Printf("botavoid %d bot %d blocked ahead, shift %.0f (now %.0f)\n", (INT32)leveltime, pnum, want, avoidshift[pnum]);
+
+		*tx = FLOAT_TO_FIXED(px);
+		*ty = FLOAT_TO_FIXED(py);
 	}
 
 	// Speed: the slowest of the coming curves, plus what coasting loses on
@@ -998,7 +1305,7 @@ boolean K_BotLineSteer(player_t *player, fixed_t *tx, fixed_t *ty, fixed_t *spee
 				maxcurv = line[jj].jump ? 1.0f : fabsf(line[jj].curv);
 			dd += line[jj].seg;
 		}
-		botline_straight[pnum] = (maxcurv * sc < LINE_STRAIGHTCURV);
+		botline_straight[pnum] = (maxcurv * sc < LINE_STRAIGHTCURV) && avoidshift[pnum] == 0.0f;
 
 		// Where the kart is against the line: the line's heading here, and
 		// the signed sideways offset from it (left positive).
